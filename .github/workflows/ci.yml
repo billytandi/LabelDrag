@@ -4,16 +4,30 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
+          cache: pip
 
       - name: Install Qt runtime libs
         run: |
@@ -26,7 +40,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Syntax check
-        run: python -m py_compile main.py canvas.py annotation.py ai_infer.py ai_model.py tests/test_app.py
+        run: python -m py_compile main.py canvas.py annotation.py ai_infer.py ai_model.py scripts/release_notes.py tests/test_app.py
 
       - name: Regression suite (headless)
         env:

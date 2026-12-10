@@ -4,32 +4,36 @@ on:
   push:
     tags:
       - "v*"
-    branches:
-      - main
-    paths:
-      - "CHANGELOG.md"
-      - ".github/workflows/release.yml"
-      - "scripts/release_notes.py"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to publish/update (blank = latest tag)"
+        description: "Tag yang akan diterbitkan (kosong = tag terbaru)"
         required: false
         type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  # Rilis tidak boleh dibuat dari commit yang tidak lulus tes.
+  test:
+    uses: ./.github/workflows/ci.yml
+
   release:
+    needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out the tagged commit
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Resolve tag and release notes
+      - name: Resolve tag
         id: meta
         run: |
           if [ "${{ github.ref_type }}" = "tag" ]; then
@@ -39,23 +43,36 @@ jobs:
           else
             TAG="$(git tag --sort=-v:refname | head -n1)"
           fi
+          if [ -z "$TAG" ]; then
+            echo "::error::No tag found to release."
+            exit 1
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Verify tag matches APP_VERSION
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: python3 scripts/check_version.py "$TAG"
+
+      - name: Build release notes from CHANGELOG.md
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
           python3 scripts/release_notes.py "$TAG" > release-notes.md
           echo "--- release notes ---"
           cat release-notes.md
 
-      - name: Create or update the GitHub release
+      - name: Publish (published releases are immutable)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" \
-              --title "LabelDrag $TAG" \
-              --notes-file release-notes.md
-          else
-            gh release create "$TAG" \
-              --title "LabelDrag $TAG" \
-              --notes-file release-notes.md \
-              --verify-tag
+            echo "Release $TAG already exists; refusing to rewrite a published release."
+            echo "Ship a new patch tag instead (e.g. v1.5.2)."
+            exit 0
           fi
+          gh release create "$TAG" \
+            --title "LabelDrag $TAG" \
+            --notes-file release-notes.md \
+            --verify-tag
