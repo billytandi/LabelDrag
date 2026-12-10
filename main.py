@@ -54,7 +54,7 @@ from annotation import Annotation
 from canvas import ImageCanvas
 
 APP_NAME = "LabelDrag"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 _ICON_PATH = Path(__file__).resolve().parent / "assets" / "labeldrag.svg"
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
