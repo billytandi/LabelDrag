@@ -96,4 +96,4 @@ git tag -a v1.5.1 -m "LabelDrag v1.5.1"
 git push origin v1.5.1
 ```
 
-Workflow bersifat idempotent: kalau release untuk tag itu sudah ada, job berhenti tanpa error. Catatan rilis dibuat otomatis dari commit sejak tag sebelumnya (`gh release create --generate-notes`). Tidak perlu PAT atau login perangkat berulang.
+Workflow bersifat idempotent: kalau release untuk tag itu sudah ada, catatannya diperbarui (bukan error). Isi catatan diambil dari bagian tag tersebut di `CHANGELOG.md` lewat `scripts/release_notes.py`; push ke `main` yang mengubah `CHANGELOG.md` juga menyinkronkan release terbaru. Tidak perlu PAT atau login perangkat berulang.
