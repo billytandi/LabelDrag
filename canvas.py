@@ -28,6 +28,7 @@ from PyQt6.QtGui import (
     QColor,
     QCursor,
     QFont,
+    QFontMetricsF,
     QImage,
     QNativeGestureEvent,
     QPainter,
@@ -94,6 +95,8 @@ class ImageCanvas(QWidget):
         self._label_font.setPointSize(9)
         self._label_font.setBold(True)
         self._pen_cache: dict = {}
+        # chip colour hex -> "#000000"/"#ffffff"; hot per-repaint lookup.
+        self._text_color_cache: dict = {}
 
         self._pixmap: QPixmap | None = None          # original-size image
         self._scaled_pixmap: QPixmap | None = None   # fit-to-view copy
@@ -635,6 +638,53 @@ class ImageCanvas(QWidget):
             return self.ai_color_for_label(ann.label)
         return ann.color or "#ffffff"
 
+    @staticmethod
+    def _relative_luminance(color_hex) -> float | None:
+        """WCAG 2.x relative luminance of ``color_hex``, or None if invalid.
+
+        sRGB channels are linearised, then weighted 0.2126R + 0.7152G +
+        0.0722B.  Returns None (instead of raising) for anything QColor
+        cannot parse, so callers can fall back safely.
+        """
+        try:
+            color = QColor(color_hex)
+            if not color.isValid():
+                return None
+            linear = [
+                c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+                for c in (color.redF(), color.greenF(), color.blueF())
+            ]
+        except Exception:
+            return None
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    def text_color_for(self, color_hex: str) -> str:
+        """Most readable label colour for a chip filled with ``color_hex``.
+
+        Instead of a luminance threshold, both text candidates (#000000 and
+        #ffffff) are scored with the WCAG contrast ratio
+        (max+0.05)/(min+0.05) against the chip and the higher one wins.  That
+        guarantees the best available contrast for every colour: the ratio can
+        never drop below sqrt(1.05 * 0.05) ~= 4.58:1, whereas a threshold can
+        pick the worse candidate near the crossover.  Cached because this runs
+        per shape on every repaint; invalid input falls back to white.
+        """
+        cached = self._text_color_cache.get(color_hex)
+        if cached is not None:
+            return cached
+        luminance = self._relative_luminance(color_hex)
+        if luminance is None:
+            return "#ffffff"
+        # Luminance of #000000 is 0.0 and of #ffffff is 1.0, so the two ratios
+        # collapse to these expressions.
+        on_black = (luminance + 0.05) / 0.05
+        on_white = 1.05 / (luminance + 0.05)
+        text = "#000000" if on_black >= on_white else "#ffffff"
+        if len(self._text_color_cache) > 64:
+            self._text_color_cache.clear()
+        self._text_color_cache[color_hex] = text
+        return text
+
     def add_annotation_from_rect(self, x1, y1, x2, y2) -> Annotation:
         # Round off float artifacts from the widget->image mapping.
         points = [[round(x, 2), round(y, 2)] for x, y in self.rect_to_polygon(x1, y1, x2, y2)]
@@ -1173,10 +1223,26 @@ class ImageCanvas(QWidget):
         if len(points) >= 2:
             painter.drawPolygon(QPolygonF(points))
 
-        if points:
-            painter.setPen(self._pen_for("#ffffff", False))
+        if points and ann.label:
+            # Label "chip": a filled rounded rect behind the text, with the
+            # text colour picked for contrast against that fill, so the label
+            # stays readable on white/bright images too (including AI shapes
+            # drawn from the bright _AI_PALETTE).
+            pos = points[0] + QPointF(2, -6)
+            metrics = QFontMetricsF(self._label_font)
+            br = metrics.boundingRect(ann.label)
+            chip = br.translated(pos).adjusted(-3.0, -1.5, 3.0, 1.5)
+            chip_hex = self.shape_color(ann)
+            chip_color = QColor(chip_hex)
+            chip_color.setAlpha(235)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(chip_color)
+            painter.drawRoundedRect(chip, 2.5, 2.5)
+            painter.setPen(QPen(QColor(self.text_color_for(chip_hex))))
             painter.setFont(self._label_font)
-            painter.drawText(points[0] + QPointF(2, -6), ann.label)
+            painter.drawText(pos, ann.label)
+            # Don't leak the chip brush into the next shape in the loop.
+            painter.setBrush(Qt.BrushStyle.NoBrush)
 
     def _draw_handles(self, painter: QPainter, ann: Annotation) -> None:
         painter.setPen(QPen(QColor("#111111"), 1))
