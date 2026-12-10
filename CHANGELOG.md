@@ -5,6 +5,14 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/) dan proyek meng
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-10
+
+### Ditambahkan
+
+- Shape hasil AI kini digambar dengan palet warna terang terpisah + garis
+  putus-putus sehingga mudah dibedakan dari anotasi manual; warna diambil dari
+  `flags.ai` sehingga bertahan setelah reload dan tidak mengubah format JSON.
+
 ### Diubah
 
 - Proses kontribusi dirapikan ke standar tim: `main` selalu siap rilis,
@@ -88,7 +96,8 @@ Rilis pertama yang dipublikasikan ke GitHub.
 - Dokumentasi workflow Git (`GIT_WORKFLOW.md`) dan skrip bantu commit fitur (`scripts/git-feature.sh`).
 - Suite tes headless: 66 pemeriksaan regresi (`tests/test_app.py`) + tes integrasi dataset nyata (`tests/test_realdata.py`).
 
-[Unreleased]: https://github.com/billytandi/LabelDrag/compare/v1.5.1...HEAD
+[Unreleased]: https://github.com/billytandi/LabelDrag/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/billytandi/LabelDrag/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/billytandi/LabelDrag/releases/tag/v1.5.1
 [1.5.0]: https://github.com/billytandi/LabelDrag/releases/tag/v1.5.0
 [1.4.0]: https://github.com/billytandi/LabelDrag/releases/tag/v1.4.0

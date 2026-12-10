@@ -1476,6 +1476,34 @@ def t_ai_model_backend():
     assert [a.label for a in cv.annotations] == ["ERASED", "STAIN"]
     assert cv.annotations[0].flags == {"ai": True, "score": 0.93}
     assert cv.annotations[1].flags["score"] == 0.71
+
+    # AI shapes use a dedicated bright palette + dashed outline, so they stay
+    # visually distinct from a manual shape that happens to share the label.
+    erased, stain = cv.annotations[0], cv.annotations[1]
+    manual = Annotation(
+        label="ERASED",
+        points=[[0, 0], [10, 0], [10, 10]],
+        color=cv.color_for_label("ERASED"),
+    )
+    assert cv._is_ai(erased) and not cv._is_ai(manual)
+    assert cv.shape_color(erased) == cv.ai_color_for_label(erased.label)
+    assert cv.shape_color(erased) != cv.color_for_label(erased.label)
+    assert cv.ai_color_for_label("ERASED") != cv.ai_color_for_label("STAIN")
+    # Manual shapes keep the old canonical per-label colour, solid outline.
+    assert cv.shape_color(manual) == cv.color_for_label("ERASED")
+    assert cv.shape_color(manual) != cv.shape_color(erased)
+    assert cv._pen_for(cv.shape_color(erased), False, True).style() == Qt.PenStyle.DashLine
+    assert cv._pen_for(cv.shape_color(manual), False).style() == Qt.PenStyle.SolidLine
+    # The AI palette is unique, disjoint from _PALETTE, and always bright.
+    ai_palette = ImageCanvas._AI_PALETTE
+    assert len(set(ai_palette)) == len(ai_palette)
+    manual_palette = set(ImageCanvas._PALETTE)
+    for hexcolor in ai_palette:
+        assert hexcolor not in manual_palette
+        c = QColor(hexcolor)
+        chans = [c.red(), c.green(), c.blue()]
+        assert max(chans) >= 240, hexcolor
+        assert max(chans) - min(chans) >= 60, hexcolor
     assert "ERASED 1, STAIN 1" in win.statusBar().currentMessage()
     assert win._is_dirty()
 
