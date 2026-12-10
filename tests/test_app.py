@@ -1555,6 +1555,62 @@ def t_per_class_thresholds():
 check("per-class thresholds filter instances and persist", t_per_class_thresholds)
 
 
+def t_threshold_hot_reload():
+    win._open_image(str(IMG)); app.processEvents()
+    win._canvas.annotations = []
+    win._refresh_list(); app.processEvents()
+    win._ai_score = 0.5
+    win._ai_thresholds = {}
+    win._ai_cache = {}
+    raw = [
+        {"label": "ERASED", "score": 0.90,
+         "points": [[10, 10], [40, 10], [40, 40], [10, 40]]},
+        {"label": "ERASED", "score": 0.60,
+         "points": [[50, 50], [80, 50], [80, 80], [50, 80]]},
+    ]
+    # The backend always runs at the fixed low floor; changing a class
+    # threshold must not change the cache identity (no re-inference).
+    win._ai_python = sys.executable
+    win._ai_weights = str(tmp / "hot.pth")
+    win._ai_config = ""
+    win._ai_classes = "ERASED,SCRATCH,STAIN"
+    cache_key = win._ai_cache_key(win._current_image_path)
+    win._ai_cache[cache_key] = raw
+
+    cmd = win._ai_command_for(IMG)
+    assert cmd[cmd.index("--score") + 1] == "0.050"
+    win._ai_thresholds = {"ERASED": 0.8}
+    assert win._ai_cache_key(win._current_image_path) == cache_key
+
+    assert win._reapply_ai_thresholds_live() is True
+    assert [a.label for a in win._canvas.annotations] == ["ERASED"]
+    assert win._canvas.annotations[0].flags["score"] == 0.9
+
+    # Lowering the floor restores the cached 0.60 candidate instantly.
+    win._ai_thresholds = {"ERASED": 0.5}
+    assert win._reapply_ai_thresholds_live() is True
+    assert len(win._canvas.annotations) == 2
+
+    # Raising it above both removes every AI shape (one undo step).
+    win._ai_thresholds = {"ERASED": 0.95}
+    assert win._reapply_ai_thresholds_live() is True
+    assert win._canvas.annotations == []
+    win.keyPressEvent(key(Qt.Key.Key_Z, CTRL)); app.processEvents()
+    assert len(win._canvas.annotations) == 2
+
+    # No cache and no AI shapes: nothing to do.
+    win._ai_cache = {}
+    win._canvas.annotations = []
+    assert win._reapply_ai_thresholds_live() is False
+
+    win._ai_thresholds = {}
+    win._ai_score = 0.5
+    win._ai_weights = ""
+    win._ai_python = ""
+    win._open_image(str(IMG)); app.processEvents()
+check("threshold changes hot-reload cached AI suggestions", t_threshold_hot_reload)
+
+
 def t_zoom_to_selection():
     win._open_image(str(BIG)); app.processEvents()
     cv.annotations = [Annotation("a", [[100, 100], [300, 100], [300, 200], [100, 200]])]

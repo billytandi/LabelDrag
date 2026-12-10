@@ -31,7 +31,7 @@ python3 main.py --version
 | `annotation.py` | `Annotation` dataclass (`label`, `points`, `group_id`, `description`, `flags`, `mask`, UI-only `color`) + `to_labelme_shape()`. Framework-independent. |
 | `ai_infer.py` | External inference backend for **AI Check**: loads a Detectron2 Mask R-CNN checkpoint, converts predicted masks to simplified polygons, prints one JSON object. Run by the configured AI Python, not by the app. |
 | `ai_model.py` | Dependency-free fallback: per-pixel OK-sample anomaly model (means/std over aligned grayscale grids). |
-| `tests/test_app.py` | Headless regression suite (72 checks, no pytest) covering all features. |
+| `tests/test_app.py` | Headless regression suite (73 checks, no pytest) covering all features. |
 | `tests/test_realdata.py` | Real-dataset integration test (read-only source; writes only in a temp copy). |
 | `assets/labeldrag.svg` | Window/taskbar icon. |
 | `requirements.txt` | `PyQt6>=6.4.0` |
@@ -102,9 +102,9 @@ Handled in `MainWindow.keyPressEvent`; the focused widget gets events first, and
 
 - Backend A (preferred): a trained Detectron2 Mask R-CNN checkpoint run by an **external** interpreter. `_ai_defaults()` auto-detects `../AI/.venv/bin/python` and `../AI/E3FA/output/**/model_best.pth` (newest) so it works out of the box on this machine; settings (`ai_python`, `ai_model_path`, `ai_config`, `ai_score`, `ai_classes`, `ai_device`, `ai_thresholds`) are QSettings keys.
 - `ai_infer.py` is the only torch/detectron2 consumer: one image in, one JSON object out (`ok`, `width`, `height`, `device`, `instances[{label, score, box, points}]`). `_mask_polygon` converts the predicted mask contour to a simplified polygon (falls back to the box). The app runs it with `Popen` inside `_AIWorker` (a `QThread`) and parses the last JSON line — it never imports torch. `_run_ai_command` pumps events while the worker runs, so the window stays responsive and Cancel kills the child; a `QProgressDialog.canceled` connection must be disconnected before `close()` (closing emits `canceled`, which would otherwise look like a user cancel).
-- **Per-class thresholds**: `_ai_thresholds` (label → floor) is a JSON QSettings blob; `_ai_threshold_for(label)` falls back to `_ai_score`, and `_ai_floor()` (minimum) is what the backend receives as `--score`. `_clean_ai_instances` applies each class's floor client-side, so the dialog (**AI → Per-class Thresholds…**, `_ai_per_class_thresholds`) can set `ERASED 0.9` while `SCRATCH` stays low.
+- **Per-class thresholds**: `_ai_thresholds` (label → floor) is a JSON QSettings blob; `_ai_threshold_for(label)` falls back to `_ai_score`. The backend always runs at `_AI_BACKEND_FLOOR` (0.05) and `_clean_ai_instances` applies each class's floor client-side, so the dialog (**AI → Per-class Thresholds…**, `_ai_per_class_thresholds`) can set `ERASED 0.9` while `SCRATCH` stays low. On accept, `_reapply_ai_thresholds_live` re-filters the cached raw candidates for the current image (one undo step, no re-inference); lowering a floor on an unscanned image needs an AI Check. `_ai_cache_key` deliberately excludes thresholds.
 - `_apply_ai_instances` inserts ordinary `Annotation`s (label = predicted class, `flags={"ai": true, "score": ...}`) in **one undo step**, selects them, and **replaces** previous `ai`-flagged shapes on that image instead of stacking. A clean scan removes stale AI shapes. Manual/loaded shapes are never touched. `_ai_apply_to_path` does the same for a sibling image and writes its JSON atomically via `_write_annotations_to`.
-- **AI Check Folder** (`Ctrl+Shift+I`, `_ai_check_folder`): iterates `_image_files`, reusing `_ai_cache` keyed by image+mtime+model+classes+device+config+floor; each result replaces only `ai` shapes and is saved next to the image. Cancel stops the child and the loop. Only available with a checkpoint (not the OK-sample fallback).
+- **AI Check Folder** (`Ctrl+Shift+I`, `_ai_check_folder`): iterates `_image_files`, reusing `_ai_cache` keyed by image+mtime+model+classes+device+config (thresholds excluded); each result replaces only `ai` shapes and is saved next to the image. Cancel stops the child and the loop. Only available with a checkpoint (not the OK-sample fallback).
 - Backend B (fallback, dependency-free): `ai_model.py` per-pixel OK-sample mean/std model (`AI → Use OK Sample Folder…`), useful only when every OK frame is the same product/framing; on the shipped E3FA folders it over-fires because OK and NG are different products/lots.
 - Models/checkpoints are not bundled; `main.py` only wires paths. Tests mock `subprocess.Popen` (not `run`) and the OK-sample path, so the suite stays offline and synchronous (the worker is awaited by the event-pump loop).
 
@@ -118,7 +118,7 @@ Handled in `MainWindow.keyPressEvent`; the focused widget gets events first, and
 ## Verified commands
 
 - Syntax: `python3 -m py_compile main.py canvas.py annotation.py tests/test_app.py`
-- Regression suite: `QT_QPA_PLATFORM=offscreen python3 tests/test_app.py` (expects `72/72 passed`)
+- Regression suite: `QT_QPA_PLATFORM=offscreen python3 tests/test_app.py` (expects `73/73 passed`)
 - Real dataset: `QT_QPA_PLATFORM=offscreen python3 tests/test_realdata.py` (skips if dataset absent; override with `LABELDRAG_DATA=/path`)
 - Headless export: `python3 main.py --export coco <folder> <out.json>`, `python3 main.py --export yolo <folder> <outdir>`, `python3 main.py --export yolo-seg <folder> <outdir>`
 - Launch: `python3 main.py [path]`

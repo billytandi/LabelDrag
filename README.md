@@ -79,8 +79,10 @@ trained Mask R-CNN checkpoint when one is available.
 - Threshold via **AI → Detection Threshold…** (default 0.50); a clean scan
   reports that the image looks OK.
 - **AI → Per-class Thresholds…** sets one confidence floor per class
-  (`ERASED`, `SCRATCH`, `STAIN`, …); the backend runs at the lowest floor and
-  each prediction is then checked against its own class floor.
+  (`ERASED`, `SCRATCH`, `STAIN`, …). Changes apply **live**: the app re-filters
+  the current image's cached candidates immediately, without re-running the
+  model. The backend itself runs at a fixed low floor (0.05) and each
+  prediction is checked against its own class floor.
 - **AI → AI Check Folder…** (`Ctrl+Shift+I`) scans the whole open folder
   image-by-image in a worker thread (Cancel stops the current process), keeps
   only `ai`-flagged suggestions, and saves each result atomically. Results are

@@ -3,6 +3,20 @@
 Semua perubahan penting LabelDrag dicatat di file ini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/) dan proyek menggunakan [Semantic Versioning](https://semver.org/).
 
+## [1.5.1] - 2026-12-10
+
+### Diubah
+
+- **Threshold AI hot reload**: backend sekarang selalu mengembalikan kandidat
+  sampai floor rendah tetap (0.05, default Detectron2), lalu floor per kelas
+  diterapkan di aplikasi. Mengubah **AI → Per-class Thresholds…** langsung
+  menyaring ulang shape AI pada gambar aktif dari cache — tanpa menjalankan
+  model lagi, dan tetap satu langkah undo. Menurunkan floor pada gambar yang
+  belum pernah dipindai tetap butuh satu AI Check.
+- Cache AI tidak lagi memasukkan threshold ke kuncinya, sehingga perubahan
+  threshold tidak membuang hasil inference.
+- Suite tes headless bertambah menjadi 73 pemeriksaan.
+
 ## [1.5.0] - 2026-12-10
 
 ### Ditambahkan
@@ -62,5 +76,6 @@ Rilis pertama yang dipublikasikan ke GitHub.
 - Dokumentasi workflow Git (`GIT_WORKFLOW.md`) dan skrip bantu commit fitur (`scripts/git-feature.sh`).
 - Suite tes headless: 66 pemeriksaan regresi (`tests/test_app.py`) + tes integrasi dataset nyata (`tests/test_realdata.py`).
 
+[1.5.1]: https://github.com/billytandi/LabelDrag/releases/tag/v1.5.1
 [1.5.0]: https://github.com/billytandi/LabelDrag/releases/tag/v1.5.0
 [1.4.0]: https://github.com/billytandi/LabelDrag/releases/tag/v1.4.0

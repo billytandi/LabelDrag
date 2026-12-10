@@ -54,7 +54,7 @@ from annotation import Annotation
 from canvas import ImageCanvas
 
 APP_NAME = "LabelDrag"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 _ICON_PATH = Path(__file__).resolve().parent / "assets" / "labeldrag.svg"
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
@@ -64,6 +64,11 @@ _IMAGE_FILTER = "Images (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff);;All file
 # external Python environment (the labeling app itself stays PyQt6-only).
 _AI_SCRIPT = Path(__file__).resolve().parent / "ai_infer.py"
 _AI_DEFAULT_CLASSES = "ERASED,SCRATCH,STAIN"
+# Fixed low floor sent to the backend so every candidate is cached; the
+# per-class floors are applied in the app afterwards. This is what makes
+# threshold changes instant (re-filter the cache instead of re-running the
+# model). 0.05 is Detectron2's own default test score threshold.
+_AI_BACKEND_FLOOR = 0.05
 
 
 def _ai_defaults() -> tuple[Path | None, Path | None]:
@@ -2395,6 +2400,12 @@ class MainWindow(QMainWindow):
         return min(values) if values else float(self._ai_score)
 
     def _ai_cache_key(self, image_path) -> tuple:
+        """Identity of a model run; deliberately excludes the thresholds.
+
+        The backend always returns candidates down to ``_AI_BACKEND_FLOOR``,
+        so changing a per-class floor only needs a re-filter of the cached
+        raw instances — no second inference run.
+        """
         try:
             mtime = Path(image_path).stat().st_mtime_ns
         except OSError:
@@ -2406,7 +2417,6 @@ class MainWindow(QMainWindow):
             self._ai_classes,
             self._ai_device,
             self._ai_config,
-            round(self._ai_floor(), 4),
         )
 
     def _ai_model_configured(self) -> bool:
@@ -2618,10 +2628,10 @@ class MainWindow(QMainWindow):
             str(image_path),
             "--weights",
             self._ai_weights,
-            # The backend pre-filters at the lowest class floor; the app
-            # applies the per-class floors afterwards.
+            # Always ask the backend for every candidate; per-class floors
+            # are applied client-side (and re-applied instantly on change).
             "--score",
-            f"{self._ai_floor():.3f}",
+            f"{_AI_BACKEND_FLOOR:.3f}",
             "--classes",
             self._ai_classes,
             "--device",
@@ -3041,6 +3051,51 @@ class MainWindow(QMainWindow):
             4000,
         )
 
+    def _reapply_ai_thresholds_live(self) -> bool:
+        """Re-filter the current image's AI shapes without re-running the model.
+
+        If the raw backend candidates are cached, they are filtered with the
+        new per-class floors and re-applied (one undo step). Otherwise only
+        existing AI shapes that are now below their floor can be removed;
+        lowering a floor then needs one AI Check run for new candidates.
+        """
+        if not self._current_image_path or self._canvas._pixmap is None:
+            return False
+        raw = self._ai_cache.get(self._ai_cache_key(self._current_image_path))
+        if raw is not None:
+            self._apply_ai_instances(raw)
+            self.statusBar().showMessage(
+                "AI thresholds applied live — cached suggestions re-filtered",
+                6000,
+            )
+            return True
+
+        kept = []
+        dropped = 0
+        for ann in self._canvas.annotations:
+            if (ann.flags or {}).get("ai"):
+                try:
+                    score = float((ann.flags or {}).get("score") or 0.0)
+                except (TypeError, ValueError):
+                    score = 0.0
+                if score < self._ai_threshold_for(ann.label):
+                    dropped += 1
+                    continue
+            kept.append(ann)
+        if not dropped:
+            return False
+        self._record_undo()
+        self._canvas.annotations = kept
+        self._refresh_list()
+        self._canvas.update()
+        self._update_dirty_ui()
+        self.statusBar().showMessage(
+            f"AI thresholds: {dropped} suggestion(s) below the new floor "
+            "removed; run AI Check to add lower-scoring ones",
+            8000,
+        )
+        return True
+
     def _ai_per_class_thresholds(self) -> None:
         """Edit one confidence floor per class (persisted to QSettings)."""
         if not self._ai_model_configured():
@@ -3069,6 +3124,13 @@ class MainWindow(QMainWindow):
         )
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
+        hint = QLabel(
+            "Changes are applied immediately to the current image using its "
+            "cached AI candidates — no model re-run. Lowering a floor for an "
+            "image that was never scanned needs one AI Check."
+        )
+        hint.setWordWrap(True)
+        form.addRow(hint)
         form.addRow(buttons)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -3081,11 +3143,13 @@ class MainWindow(QMainWindow):
         self._ai_score = self._ai_floor()
         self._settings.setValue("ai_score", self._ai_score)
         self._update_ai_status()
+        applied = self._reapply_ai_thresholds_live()
         summary = ", ".join(
             f"{name} {value:.2f}"
             for name, value in self._ai_thresholds.items()
         )
-        self.statusBar().showMessage(f"AI thresholds: {summary}", 6000)
+        suffix = " — applied live" if applied else " — affects the next scan"
+        self.statusBar().showMessage(f"AI thresholds: {summary}{suffix}", 6000)
 
     def _clear_ai_model(self) -> None:
         self._ai_model = OKSampleModel()
