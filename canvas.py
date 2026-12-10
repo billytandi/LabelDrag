@@ -62,6 +62,14 @@ class ImageCanvas(QWidget):
         "#8c564b", "#e377c2", "#17becf", "#bcbd22", "#a65628",
         "#f781bf", "#00bfbf", "#000000", "#808080", "#336699",
     ]
+    # Dedicated palette for AI-generated shapes: bright, high-contrast hues,
+    # deliberately separate from _PALETTE above so AI and manual annotations
+    # of the same label never share a colour.
+    _AI_PALETTE = [
+        "#00e5ff", "#ff2ecc", "#b4ff00", "#ff9500", "#7c4dff",
+        "#00ff9c", "#ff4d6d", "#00a2ff", "#fff200", "#ff6ec7",
+        "#00ffe7", "#ffb300", "#9dff00", "#8a7dff",
+    ]
     _MIN_ZOOM = 0.25
     _MAX_ZOOM = 8.0
 
@@ -110,6 +118,8 @@ class ImageCanvas(QWidget):
 
         # label -> colour registry (session-wide; not cleared per image).
         self._label_colors: dict[str, str] = {}
+        # Separate registry for AI-flagged shapes (see _AI_PALETTE).
+        self._ai_label_colors: dict[str, str] = {}
 
         # View-only aids (never written to the JSON): hide shapes to inspect
         # the image, an exposure offset for dark/bright frames, and a contrast
@@ -587,6 +597,43 @@ class ImageCanvas(QWidget):
             color = "#%02x%02x%02x" % (round(r * 255), round(g * 255), round(b * 255))
         self._label_colors[label] = color
         return color
+
+    def ai_color_for_label(self, label: str) -> str:
+        """Canonical colour for an AI-flagged shape's label (own palette)."""
+        color = self._ai_label_colors.get(label)
+        if color is not None:
+            return color
+        idx = len(self._ai_label_colors)
+        if idx < len(self._AI_PALETTE):
+            color = self._AI_PALETTE[idx]
+        else:
+            # Golden-angle hue spread, but bright and saturated to stay vivid.
+            hue = (idx * 137.508) % 360.0
+            color = self._golden_ai_color(hue)
+            # Never reuse a manual/AI colour already handed out.
+            taken = set(self._label_colors.values()) | set(self._ai_label_colors.values())
+            attempts = 0
+            while color in taken and attempts < 40:
+                hue = (hue + 24.0) % 360.0
+                color = self._golden_ai_color(hue)
+                attempts += 1
+        self._ai_label_colors[label] = color
+        return color
+
+    @staticmethod
+    def _golden_ai_color(hue: float) -> str:
+        r, g, b = colorsys.hls_to_rgb(hue / 360.0, 0.62, 1.0)
+        return "#%02x%02x%02x" % (round(r * 255), round(g * 255), round(b * 255))
+
+    def _is_ai(self, ann) -> bool:
+        """True when a shape was produced by AI Check (flags.ai)."""
+        return bool((getattr(ann, "flags", None) or {}).get("ai"))
+
+    def shape_color(self, ann) -> str:
+        """Paint colour: AI palette for flags.ai shapes, else canonical."""
+        if self._is_ai(ann):
+            return self.ai_color_for_label(ann.label)
+        return ann.color or "#ffffff"
 
     def add_annotation_from_rect(self, x1, y1, x2, y2) -> Annotation:
         # Round off float artifacts from the widget->image mapping.
@@ -1104,18 +1151,22 @@ class ImageCanvas(QWidget):
             painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.end()
 
-    def _pen_for(self, color_hex: str, selected: bool) -> QPen:
-        key = (color_hex, selected)
+    def _pen_for(self, color_hex: str, selected: bool, dashed: bool = False) -> QPen:
+        key = (color_hex, selected, dashed)
         pen = self._pen_cache.get(key)
         if pen is None:
             if len(self._pen_cache) > 64:
                 self._pen_cache.clear()
             pen = QPen(QColor(color_hex), 3 if selected else 2)
+            if dashed:
+                pen.setStyle(Qt.PenStyle.DashLine)
             self._pen_cache[key] = pen
         return pen
 
     def _draw_annotation(self, painter: QPainter, ann: Annotation, selected: bool) -> None:
-        painter.setPen(self._pen_for(ann.color or "#ffffff", selected))
+        painter.setPen(
+            self._pen_for(self.shape_color(ann), selected, dashed=self._is_ai(ann))
+        )
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
         points = [QPointF(*self.image_to_widget(p[0], p[1])) for p in ann.points]
