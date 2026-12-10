@@ -335,6 +335,16 @@ parse, times loading, and verifies the source directory is untouched.
 | `tests/` | Headless regression + real-dataset integration tests |
 | `assets/labeldrag.svg` | Window icon |
 
+## Contributing & release workflow
+
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — setup lokal, tes wajib, aturan PR.
+- [`GIT_WORKFLOW.md`](GIT_WORKFLOW.md) — alur branch/PR/review/CI, branch
+  protection, semantic versioning, rilis dari tag, dan hotfix.
+- [`CHANGELOG.md`](CHANGELOG.md) — riwayat rilis.
+
+Rilis dibuat otomatis saat tag `v*` di-push; workflow menjalankan tes, memeriksa
+tag terhadap `APP_VERSION`, lalu menerbitkan GitHub Release dari `CHANGELOG.md`.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

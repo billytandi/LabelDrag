@@ -3,6 +3,18 @@
 Semua perubahan penting LabelDrag dicatat di file ini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/) dan proyek menggunakan [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Diubah
+
+- Proses kontribusi dirapikan ke standar tim: `main` selalu siap rilis,
+  perubahan lewat PR + review + CI wajib, rilis hanya dari tag, dan tag yang
+  sudah terbit tidak pernah dipindahkan.
+- CI kini berjalan di Python 3.11 dan 3.12, bisa dipanggil ulang oleh workflow
+  rilis, dan memeriksa `APP_VERSION` terhadap tag.
+- Ditambahkan template PR/issue, Dependabot, CODEOWNERS, `CONTRIBUTING.md`,
+  serta panduan alur kerja lengkap di `GIT_WORKFLOW.md`.
+
 ## [1.5.1] - 2026-12-10
 
 ### Diubah
@@ -76,6 +88,7 @@ Rilis pertama yang dipublikasikan ke GitHub.
 - Dokumentasi workflow Git (`GIT_WORKFLOW.md`) dan skrip bantu commit fitur (`scripts/git-feature.sh`).
 - Suite tes headless: 66 pemeriksaan regresi (`tests/test_app.py`) + tes integrasi dataset nyata (`tests/test_realdata.py`).
 
+[Unreleased]: https://github.com/billytandi/LabelDrag/compare/v1.5.1...HEAD
 [1.5.1]: https://github.com/billytandi/LabelDrag/releases/tag/v1.5.1
 [1.5.0]: https://github.com/billytandi/LabelDrag/releases/tag/v1.5.0
 [1.4.0]: https://github.com/billytandi/LabelDrag/releases/tag/v1.4.0

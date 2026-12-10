@@ -118,6 +118,8 @@ Handled in `MainWindow.keyPressEvent`; the focused widget gets events first, and
 ## Verified commands
 
 - Syntax: `python3 -m py_compile main.py canvas.py annotation.py tests/test_app.py`
+- Version/tag guard: `python3 scripts/check_version.py vX.Y.Z` (fails unless it equals `APP_VERSION`; release workflow runs it)
+- Release notes: `python3 scripts/release_notes.py vX.Y.Z` (extracts that section from `CHANGELOG.md`)
 - Regression suite: `QT_QPA_PLATFORM=offscreen python3 tests/test_app.py` (expects `73/73 passed`)
 - Real dataset: `QT_QPA_PLATFORM=offscreen python3 tests/test_realdata.py` (skips if dataset absent; override with `LABELDRAG_DATA=/path`)
 - Headless export: `python3 main.py --export coco <folder> <out.json>`, `python3 main.py --export yolo <folder> <outdir>`, `python3 main.py --export yolo-seg <folder> <outdir>`
@@ -129,7 +131,8 @@ Handled in `MainWindow.keyPressEvent`; the focused widget gets events first, and
 - The label combo **starts empty** (placeholder only, no default `"object"`). Labels auto-register when typed-and-committed (`editingFinished` → `_commit_typed_label`), used to create an annotation, applied via Set Label, or loaded from JSON (`_register_label`/`_sync_labels_from_annotations`). The box auto-shows the selected shape's label and, on navigation, the last-used label if present on that image else its first label (or `_last_label` when the image has none). Drawing with an empty box reuses `_last_label`, else `"unlabeled"`. All auto-showing respects the typing guard.
 - `color` on `Annotation` is UI-only and **canonical per label**: `ImageCanvas.color_for_label()` uses a 20-colour palette in first-appearance order then golden-angle HSL hues — same label always same colour. Relabeling applies the new label's colour to every shape with it; loaded/pasted shapes get canonical colours. LabelMe JSON has no color field, so it is not exported.
 - `ImageCanvas` signals: `annotation_created` (refresh list), `selection_changed` (sync listbox, signals blocked during rebuild), `before_change` (undo snapshot), `changed` (dirty UI), `cycle_requested` (Tab handling).
-- QSettings org/app are both `LabelDrag` (window geometry, auto-save, lock-zoom, dark mode, last folder, AI settings). `APP_VERSION = "1.5.0"`.
+- QSettings org/app are both `LabelDrag` (window geometry, auto-save, lock-zoom, dark mode, last folder, AI settings). `APP_VERSION = "1.5.1"`.
+- Release flow: bump `APP_VERSION`, add a `## [x.y.z]` section to `CHANGELOG.md`, merge, then push an annotated tag `vX.Y.Z`. `.github/workflows/release.yml` re-runs CI, checks tag == `APP_VERSION`, and creates the release from the changelog. Published tags/releases are immutable — never move one; ship the next patch tag instead.
 - Qt gotcha: `QPushButton.clicked` and `QAction.triggered` pass a `checked: bool`. Slots with an optional first parameter (e.g. `_open_image(path=None)`, `_open_folder(folder=None)`) would receive `False` and must ignore non-`str`/`PathLike` values — otherwise the button silently does nothing. `tests/test_app.py::t_open_buttons_and_menu` clicks the real buttons to guard this.
 - Shape metadata is edited via `ShapePropertiesDialog` (`Ctrl+E` / sidebar button). `_text_to_flags`/`_flags_to_text` parse/emit `key=value` lines (bool/int/float/string) or a JSON object; malformed input reopens the dialog rather than losing edits. Applying properties to a multi-selection records exactly one undo step and does not touch geometry/colours; list rows gain `✎`/`⚑`/`#id` markers.
 
