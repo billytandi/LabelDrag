@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Pertanyaan penggunaan
+    url: https://github.com/billytandi/LabelDrag/discussions
+    about: Gunakan Discussions untuk pertanyaan umum, bukan issue bug.

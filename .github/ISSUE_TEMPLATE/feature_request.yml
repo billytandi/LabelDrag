@@ -1,0 +1,42 @@
+name: Feature request
+description: Usulkan fitur atau peningkatan
+title: "[feat]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Masalah yang ingin diselesaikan
+      description: Jelaskan kebutuhan pengguna, bukan hanya solusinya.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Usulan solusi
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatif yang dipertimbangkan
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Drawing / editing
+        - Folder / batch workflow
+        - AI Check
+        - Export / validation
+        - UI / accessibility
+        - Other
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Konfirmasi
+      options:
+        - label: Saya sudah mencari issue/diskusi serupa.
+          required: true

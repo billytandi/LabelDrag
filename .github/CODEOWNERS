@@ -1,0 +1,3 @@
+# Pemilik review default. GitHub otomatis meminta review dari pemilik
+# ketika sebuah PR menyentuh file yang cocok.
+* @billytandi

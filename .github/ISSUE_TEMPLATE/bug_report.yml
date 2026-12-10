@@ -1,0 +1,52 @@
+name: Bug report
+description: Laporkan perilaku yang salah atau crash
+title: "[bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Terima kasih sudah melapor. Jangan sertakan data pelanggan atau token.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: Apa yang terjadi?
+      description: Jelaskan perilaku aktual dan yang diharapkan.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Langkah reproduksi
+      placeholder: |
+        1. Buka folder ...
+        2. Tekan ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Versi LabelDrag
+      description: Output `python3 main.py --version`
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Lingkungan
+      description: OS, versi Python, PyQt6, dan mode tampilan (X11/Wayland/offscreen)
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log / traceback
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Konfirmasi
+      options:
+        - label: Saya sudah mencari issue serupa.
+          required: true
+        - label: Tidak ada data rahasia di laporan ini.
+          required: true
