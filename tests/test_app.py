@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 os.chdir(ROOT)
 
 from PyQt6.QtCore import Qt, QEvent, QPointF
-from PyQt6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPixmap
+from PyQt6.QtGui import QColor, QImage, QKeyEvent, QMouseEvent, QPainter, QPixmap
 from PyQt6.QtWidgets import QApplication
 
 import main as main_mod
@@ -1504,6 +1504,65 @@ def t_ai_model_backend():
         chans = [c.red(), c.green(), c.blue()]
         assert max(chans) >= 240, hexcolor
         assert max(chans) - min(chans) >= 60, hexcolor
+    # Label text on the chip must contrast with the chip fill.  The colour is
+    # picked by max contrast (not a luminance threshold), so every palette
+    # colour must clear the 4.5:1 minimum for 9pt text.
+    def relative_luminance(hexcolor):
+        col = QColor(hexcolor)
+        linear = [
+            v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+            for v in (col.redF(), col.greenF(), col.blueF())
+        ]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    def contrast_ratio(hex_a, hex_b):
+        la, lb = relative_luminance(hex_a), relative_luminance(hex_b)
+        return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+    manual_palette_list = list(ImageCanvas._PALETTE)
+    assert len(manual_palette_list) == 20
+    for hexcolor in list(ai_palette) + manual_palette_list:
+        chip_text = cv.text_color_for(hexcolor)
+        assert chip_text in ("#000000", "#ffffff"), (hexcolor, chip_text)
+        ratio = contrast_ratio(hexcolor, chip_text)
+        assert ratio >= 4.5, (hexcolor, chip_text, round(ratio, 2))
+    assert cv.text_color_for("#fff200") == "#000000"   # bright AI yellow
+    assert cv.text_color_for("#00e5ff") == "#000000"   # bright AI cyan
+    assert cv.text_color_for("#000000") == "#ffffff"   # dark manual black
+    assert cv.text_color_for("#336699") == "#ffffff"   # dark manual blue
+    # Mid-luminance red (#e41a1c, L~0.172) is actually more readable with
+    # white text; the old 0.15 threshold wrongly chose dark and scored ~4.0:1.
+    assert cv.text_color_for("#e41a1c") == "#ffffff"
+    for bad in ("not-a-color", ""):
+        assert cv.text_color_for(bad) == "#ffffff"     # invalid -> safe
+
+    # Visual headless check: a white image plus an AI chip must still show
+    # dark glyph pixels.  The old always-white text rendered nothing here.
+    white = make_image(tmp / "label_chip_white.png", 400, 300, "#ffffff")
+    chip_cv = ImageCanvas()
+    chip_cv.resize(400, 300)
+    chip_cv.load_image(str(white))
+    chip_cv.annotations = [Annotation(
+        label="AIX",
+        points=[[50, 50], [200, 50], [200, 150], [50, 150]],
+        flags={"ai": True},
+    )]
+    shot = QImage(400, 300, QImage.Format.Format_RGB32)
+    shot.fill(QColor("#ffffff"))
+    shot_painter = QPainter(shot)
+    chip_cv.render(shot_painter)
+    shot_painter.end()
+    dark_px = chip_px = 0
+    for y in range(20, 70):          # around the chip at image y=50
+        for x in range(40, 200):      # label starts at image x=50
+            c = shot.pixelColor(x, y)
+            if (c.red() + c.green() + c.blue()) / 3 < 100:
+                dark_px += 1
+            if c.red() < 120 and c.green() > 200 and c.blue() > 200:
+                chip_px += 1
+    assert dark_px >= 10, dark_px
+    assert chip_px >= 10, chip_px
+    chip_cv.deleteLater()
     assert "ERASED 1, STAIN 1" in win.statusBar().currentMessage()
     assert win._is_dirty()
 

@@ -5,6 +5,16 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/) dan proyek meng
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-10
+
+### Diperbaiki
+
+- Teks label shape selalu putih tanpa latar sehingga tidak terbaca di gambar
+  terang (termasuk shape AI yang berpalet terang); kini label memakai chip
+  berlatar warna shape dan warna teks dipilih dari rasio kontras WCAG tertinggi
+  (minimal 4.5:1), dan ditambahkan tes render headless agar regresi ini
+  tertangkap otomatis.
+
 ## [1.6.0] - 2026-12-10
 
 ### Ditambahkan
@@ -96,7 +106,8 @@ Rilis pertama yang dipublikasikan ke GitHub.
 - Dokumentasi workflow Git (`GIT_WORKFLOW.md`) dan skrip bantu commit fitur (`scripts/git-feature.sh`).
 - Suite tes headless: 66 pemeriksaan regresi (`tests/test_app.py`) + tes integrasi dataset nyata (`tests/test_realdata.py`).
 
-[Unreleased]: https://github.com/billytandi/LabelDrag/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/billytandi/LabelDrag/compare/v1.6.1...HEAD
+[1.6.1]: https://github.com/billytandi/LabelDrag/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/billytandi/LabelDrag/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/billytandi/LabelDrag/releases/tag/v1.5.1
 [1.5.0]: https://github.com/billytandi/LabelDrag/releases/tag/v1.5.0
