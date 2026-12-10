@@ -20,15 +20,17 @@ import os
 import re
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
-from PyQt6.QtCore import QSettings, Qt
+from PyQt6.QtCore import QEventLoop, QSettings, QThread, Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QIcon, QImageReader, QIntValidator
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -40,6 +42,7 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
+    QProgressDialog,
     QPushButton,
     QSplitter,
     QVBoxLayout,
@@ -51,7 +54,7 @@ from annotation import Annotation
 from canvas import ImageCanvas
 
 APP_NAME = "LabelDrag"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 _ICON_PATH = Path(__file__).resolve().parent / "assets" / "labeldrag.svg"
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
@@ -95,6 +98,59 @@ def _ai_defaults() -> tuple[Path | None, Path | None]:
         model = found[0] if found else None
     return (python if python.is_file() else None, model if model else None)
 
+
+
+class _AIWorker(QThread):
+    """Run the external AI backend off the GUI thread, cancellably.
+
+    The backend is started with ``Popen`` so Cancel can actually terminate
+    the child process (a 300 s timeout alone cannot be interrupted).  The
+    caller spins a local event loop so the window stays responsive.
+    """
+
+    done = pyqtSignal(object)  # (returncode, stdout, stderr) or an exception
+
+    def __init__(self, cmd, timeout: int = 300, parent=None):
+        super().__init__(parent)
+        self._cmd = list(cmd)
+        self._timeout = timeout
+        self._proc = None
+        self.cancelled = False
+        self.result = None
+
+    def cancel(self) -> None:
+        self.cancelled = True
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001 - already exited
+                pass
+
+    def run(self) -> None:  # noqa: D401 - Qt entry point
+        try:
+            proc = subprocess.Popen(
+                self._cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self._proc = proc
+            try:
+                out, err = proc.communicate(timeout=self._timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                out, err = proc.communicate()
+                self.result = subprocess.TimeoutExpired(self._cmd, self._timeout)
+                self.done.emit(self.result)
+                return
+            if self.cancelled:
+                self.result = None
+                return
+            self.result = (proc.returncode, out, err)
+        except Exception as exc:  # noqa: BLE001 - surface to the GUI
+            self.result = exc
+        self.done.emit(self.result)
 
 
 def _natural_key(path: Path):
@@ -254,6 +310,7 @@ def validate_folder(folder: str) -> int:
                 f"image is {size.width()}x{size.height()}"
             )
         total_shapes += len(shapes)
+        seen_shapes: dict[tuple, int] = {}
         for number, shape in enumerate(shapes, 1):
             if not isinstance(shape, dict):
                 errors.append(f"{json_path.name} shape {number}: not an object")
@@ -268,6 +325,7 @@ def validate_folder(folder: str) -> int:
                 errors.append(f"{json_path.name} shape {number}: no points")
                 continue
             outside = False
+            clean_points = []
             for point in points:
                 try:
                     x, y = float(point[0]), float(point[1])
@@ -277,12 +335,35 @@ def validate_folder(folder: str) -> int:
                     )
                     outside = True
                     break
+                clean_points.append((x, y))
                 if x < -0.5 or y < -0.5 or x > size.width() + 0.5 or y > size.height() + 0.5:
                     outside = True
             if outside:
                 warnings.append(
                     f"{json_path.name} shape {number}: point outside the image"
                 )
+            if len(clean_points) >= 3:
+                area = _polygon_area(clean_points)
+                if area < 0.5:
+                    warnings.append(
+                        f"{json_path.name} shape {number}: nearly zero area "
+                        f"({area:.2f} px²)"
+                    )
+                if _polygon_self_intersects(clean_points):
+                    warnings.append(
+                        f"{json_path.name} shape {number}: self-intersecting polygon"
+                    )
+                key = (
+                    label,
+                    tuple((round(px, 2), round(py, 2)) for px, py in clean_points),
+                )
+                if key in seen_shapes:
+                    warnings.append(
+                        f"{json_path.name} shape {number}: duplicate of shape "
+                        f"{seen_shapes[key]}"
+                    )
+                else:
+                    seen_shapes[key] = number
 
     annotated_stems = {p.stem for p in json_files}
     image_stems = {p.stem for p in images}
@@ -362,6 +443,49 @@ def _polygon_area(points) -> float:
         x2, y2 = points[(i + 1) % len(points)]
         area += x1 * y2 - x2 * y1
     return abs(area) / 2.0
+
+
+def _segments_intersect(a, b, c, d) -> bool:
+    """True when segments AB and CD cross (touching endpoints count)."""
+
+    def ccw(p, q, r):
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    def between(p, q, r):
+        return (
+            min(p[0], r[0]) - 1e-9 <= q[0] <= max(p[0], r[0]) + 1e-9
+            and min(p[1], r[1]) - 1e-9 <= q[1] <= max(p[1], r[1]) + 1e-9
+        )
+
+    d1, d2 = ccw(a, b, c), ccw(a, b, d)
+    d3, d4 = ccw(c, d, a), ccw(c, d, b)
+    if ((d1 > 0 > d2) or (d1 < 0 < d2)) and ((d3 > 0 > d4) or (d3 < 0 < d4)):
+        return True
+    if abs(d1) < 1e-9 and between(a, c, b):
+        return True
+    if abs(d2) < 1e-9 and between(a, d, b):
+        return True
+    if abs(d3) < 1e-9 and between(c, a, d):
+        return True
+    if abs(d4) < 1e-9 and between(c, b, d):
+        return True
+    return False
+
+
+def _polygon_self_intersects(points) -> bool:
+    """True when a polygon's non-adjacent edges cross each other."""
+    n = len(points)
+    if n < 4:
+        return False
+    for i in range(n):
+        a, b = points[i], points[(i + 1) % n]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue  # first and last edges share a vertex
+            c, d = points[j], points[(j + 1) % n]
+            if _segments_intersect(a, b, c, d):
+                return True
+    return False
 
 
 def _image_dimensions(image: Path, data):
@@ -492,6 +616,66 @@ def export_yolo(folder: str, out_dir: str) -> int:
         written += 1
     print(
         f"YOLO export: {written} label files, {len(names)} classes -> {target_dir}"
+    )
+    return 0
+
+
+def export_yolo_seg(folder: str, out_dir: str) -> int:
+    """Write YOLO-segmentation label files (class x1 y1 x2 y2 ... normalized).
+
+    Each line is one polygon; coordinates are normalised to [0, 1] by the
+    image dimensions.  Shapes with fewer than three points are skipped
+    (an instance mask needs a polygon), but unannotated images still get an
+    empty file so they count as negatives.
+    """
+    root = Path(folder)
+    if not root.is_dir():
+        print(f"error: not a directory: {folder}")
+        return 2
+    records = []
+    labels = set()
+    for image, data in _iter_dataset(root):
+        width, height = _image_dimensions(image, data)
+        shapes = []
+        if data and isinstance(data.get("shapes"), list):
+            for shape in data["shapes"]:
+                if not isinstance(shape, dict):
+                    continue
+                points = _shape_points(shape)
+                if len(points) < 3:
+                    continue
+                label = str(shape.get("label") or "").strip() or "unlabeled"
+                labels.add(label)
+                shapes.append((label, points))
+        records.append((image, width, height, shapes))
+
+    names = sorted(labels)
+    index = {name: i for i, name in enumerate(names)}
+    target_dir = Path(out_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    (target_dir / "classes.txt").write_text(
+        "\n".join(names) + ("\n" if names else ""), encoding="utf-8"
+    )
+
+    written = 0
+    for image, width, height, shapes in records:
+        lines = []
+        if width > 0 and height > 0:
+            for label, points in shapes:
+                coords = []
+                for x, y in points:
+                    coords.append(min(1.0, max(0.0, x / width)))
+                    coords.append(min(1.0, max(0.0, y / height)))
+                lines.append(
+                    f"{index[label]} " + " ".join(f"{v:.6f}" for v in coords)
+                )
+        (target_dir / f"{image.stem}.txt").write_text(
+            "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8"
+        )
+        written += 1
+    print(
+        f"YOLO-seg export: {written} label files, {len(names)} classes -> "
+        f"{target_dir}"
     )
     return 0
 
@@ -636,6 +820,14 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError):
             self._ai_sigma = 3.5
         self._ai_label = "NG"
+        # Per-class confidence floors (label -> score).  Empty means "use the
+        # single global ``_ai_score`` for every class" (backwards compatible).
+        self._ai_thresholds = self._load_ai_thresholds()
+        # (image, mtime, model, classes, device) -> instances, used by the
+        # batch scanner so revisiting a folder does not re-run the model.
+        self._ai_cache: dict[tuple, list] = {}
+        self._ai_worker = None
+        self._dark_mode = self._settings.value("dark_mode", False, type=bool)
 
         self._canvas = ImageCanvas(self)
         self._canvas.annotation_created.connect(self._on_annotation_created)
@@ -647,6 +839,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._build_menu()
+        self._apply_theme()
         self._restore_window_state()
         self._update_position_ui()
         self._update_edit_menu()
@@ -840,6 +1033,7 @@ class MainWindow(QMainWindow):
         file_menu = menubar.addMenu("File")
         add_action(file_menu, "Open Image", self._open_image, "Ctrl+O")
         add_action(file_menu, "Open Folder", self._open_folder, "Ctrl+Shift+O")
+        add_action(file_menu, "Reopen Last Folder", self._reopen_last_folder)
         file_menu.addSeparator()
         add_action(file_menu, "Previous Image", self._prev_image, "←")
         add_action(file_menu, "Next Image", self._next_image, "→")
@@ -856,9 +1050,13 @@ class MainWindow(QMainWindow):
         add_action(file_menu, "Save Annotations", self._quick_save, "Ctrl+S")
         add_action(file_menu, "Save As…", self._save_annotations)
         add_action(file_menu, "Load Annotations", self._load_annotations)
+        add_action(file_menu, "Validate Folder…", self._validate_folder_ui)
         file_menu.addSeparator()
         add_action(file_menu, "Export COCO JSON…", self._export_coco)
         add_action(file_menu, "Export YOLO Labels…", self._export_yolo)
+        add_action(
+            file_menu, "Export YOLO Segmentation…", self._export_yolo_seg
+        )
         file_menu.addSeparator()
         add_action(file_menu, "Exit", self.close, "Ctrl+Q")
 
@@ -885,6 +1083,9 @@ class MainWindow(QMainWindow):
         add_action(view_menu, "Zoom In", self._zoom_in, "Ctrl++")
         add_action(view_menu, "Zoom Out", self._zoom_out, "Ctrl+-")
         add_action(view_menu, "Reset Zoom (Fit)", self._canvas.reset_zoom, "Ctrl+0")
+        add_action(
+            view_menu, "Zoom to Selection", self._zoom_to_selection, "F"
+        )
         view_menu.addSeparator()
         add_action(
             view_menu,
@@ -918,6 +1119,13 @@ class MainWindow(QMainWindow):
             checkable=True,
         )
         self._lock_zoom_action.setChecked(self._lock_zoom)
+        self._dark_mode_action = add_action(
+            view_menu,
+            "Dark Mode",
+            self._set_dark_mode,
+            checkable=True,
+        )
+        self._dark_mode_action.setChecked(self._dark_mode)
 
         ai_menu = menubar.addMenu("AI")
         add_action(ai_menu, "Set AI Model (.pth)…", self._choose_ai_model)
@@ -925,6 +1133,12 @@ class MainWindow(QMainWindow):
             ai_menu, "Set AI Python Interpreter…", self._choose_ai_python
         )
         add_action(ai_menu, "AI Check", self._ai_check, "Ctrl+I")
+        add_action(
+            ai_menu, "AI Check Folder…", self._ai_check_folder, "Ctrl+Shift+I"
+        )
+        add_action(
+            ai_menu, "Per-class Thresholds…", self._ai_per_class_thresholds
+        )
         add_action(ai_menu, "Detection Threshold…", self._ai_sensitivity)
         ai_menu.addSeparator()
         add_action(
@@ -995,7 +1209,7 @@ class MainWindow(QMainWindow):
             elif key == Qt.Key.Key_E:
                 self._edit_shape_properties()
             elif key == Qt.Key.Key_I:
-                self._ai_check()
+                self._ai_check_folder() if shift else self._ai_check()
             elif key == Qt.Key.Key_Backslash:
                 self._contrast_reset()
             elif key == Qt.Key.Key_Tab:
@@ -1058,6 +1272,10 @@ class MainWindow(QMainWindow):
             return
         elif key == Qt.Key.Key_BraceLeft:
             self._contrast_down()
+            event.accept()
+            return
+        elif key == Qt.Key.Key_F:
+            self._zoom_to_selection()
             event.accept()
             return
         elif key == Qt.Key.Key_N:
@@ -1216,6 +1434,29 @@ class MainWindow(QMainWindow):
         self._lock_zoom = bool(checked)
         self._settings.setValue("lock_zoom", self._lock_zoom)
 
+    def _apply_theme(self) -> None:
+        if not getattr(self, "_dark_mode", False):
+            self.setStyleSheet("")
+            return
+        self.setStyleSheet(
+            "QMainWindow, QWidget { background-color: #23272e; color: #e6e6e6; }"
+            "QLineEdit, QPlainTextEdit, QListWidget, QComboBox, QDoubleSpinBox {"
+            " background-color: #2c313a; color: #e6e6e6;"
+            " border: 1px solid #3a404a; border-radius: 3px; padding: 2px; }"
+            "QPushButton { background-color: #343a45; color: #e6e6e6;"
+            " border: 1px solid #474e59; border-radius: 4px; padding: 4px; }"
+            "QPushButton:hover { background-color: #3f4652; }"
+            "QMenuBar, QMenu { background-color: #23272e; color: #e6e6e6; }"
+            "QMenu::item:selected { background-color: #3a516e; }"
+            "QListWidget::item:selected { background-color: #3a516e; }"
+            "QStatusBar { color: #cfcfcf; }"
+        )
+
+    def _set_dark_mode(self, checked: bool) -> None:
+        self._dark_mode = bool(checked)
+        self._settings.setValue("dark_mode", self._dark_mode)
+        self._apply_theme()
+
     # ------------------------------------------------------------------ #
     # Label tracking: the dropdown is populated automatically from every
     # label that is typed, applied, created, or loaded — and the box
@@ -1295,6 +1536,12 @@ class MainWindow(QMainWindow):
 
     def _zoom_out(self) -> None:
         self._canvas.zoom_by(0.8)
+
+    def _zoom_to_selection(self) -> None:
+        if not self._canvas.zoom_to_selection():
+            self.statusBar().showMessage(
+                "Zoom to selection: select an annotation first (F)", 3000
+            )
 
     def _on_zoom_changed(self, factor: float) -> None:
         if hasattr(self, "_zoom_label"):
@@ -1384,6 +1631,40 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Export failed", str(exc))
             return
         self.statusBar().showMessage(buffer.getvalue().strip(), 6000)
+
+    def _export_yolo_seg(self) -> None:
+        folder = self._current_folder()
+        if not folder:
+            QMessageBox.warning(self, "Export", "Open a folder first to export.")
+            return
+        out = QFileDialog.getExistingDirectory(
+            self, "Export YOLO-segmentation labels to folder", folder
+        )
+        if not out:
+            return
+        buffer = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buffer):
+                export_yolo_seg(folder, out)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+            return
+        self.statusBar().showMessage(buffer.getvalue().strip(), 6000)
+
+    def _validate_folder_ui(self) -> None:
+        folder = self._current_folder() or QFileDialog.getExistingDirectory(
+            self, "Validate Folder"
+        )
+        if not folder:
+            return
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = validate_folder(folder)
+        text = buffer.getvalue().strip() or "No output."
+        if len(text) > 6000:
+            text = text[:3000] + "\n…\n" + text[-3000:]
+        title = "Validation — OK" if code == 0 else "Validation — errors found"
+        QMessageBox.information(self, title, text)
 
     def _use_rectangle_tool(self) -> None:
         self._set_tool("rectangle")
@@ -1580,18 +1861,17 @@ class MainWindow(QMainWindow):
     # Saving: quick-save writes the sibling JSON directly (Ctrl+S);
     # Save As… (_save_annotations) goes through a dialog.
     # ------------------------------------------------------------------ #
-    def _write_annotations_json(self, path) -> None:
-        """Write LabelMe JSON, preserving everything we did not change.
+    def _write_annotations_to(self, target_path, image_path, anns, iw, ih) -> None:
+        """Write LabelMe JSON for ``image_path`` to ``target_path``.
 
-        Starts from the image's original JSON (when available) so version,
-        top-level flags, embedded ``imageData`` and per-shape extras survive;
-        only ``shapes`` and the dimensions are rewritten.
+        Lossless: starts from the image's original JSON (when available) so
+        version, top-level flags, embedded ``imageData`` and per-shape extras
+        survive; only ``shapes`` and the dimensions are rewritten.  Atomic
+        write: a crash or full disk cannot truncate existing annotations.
         """
-        image_path = self._current_image_path
-        iw, ih = self._canvas.image_size
-        target = Path(path)
-
-        meta = self._json_meta.get(image_path)
+        target = Path(target_path)
+        key = str(image_path)
+        meta = self._json_meta.get(key)
         if not isinstance(meta, dict):
             meta = None
             if target.exists():
@@ -1604,14 +1884,12 @@ class MainWindow(QMainWindow):
         data = dict(meta) if meta else {}
         data.setdefault("version", "4.5.6")
         data.setdefault("flags", {})
-        data["shapes"] = [ann.to_labelme_shape() for ann in self._canvas.annotations]
+        data["shapes"] = [ann.to_labelme_shape() for ann in anns]
         data["imagePath"] = Path(image_path).name
         data.setdefault("imageData", None)
         data["imageHeight"] = ih
         data["imageWidth"] = iw
 
-        # Atomic write: a crash or full disk must not truncate existing
-        # annotations (auto-save happens on every navigation).
         temp_path = target.with_name(target.name + ".tmp")
         try:
             with open(temp_path, "w", encoding="utf-8") as handle:
@@ -1621,14 +1899,22 @@ class MainWindow(QMainWindow):
             if temp_path.exists():
                 temp_path.unlink(missing_ok=True)
 
-        self._json_meta[image_path] = data
+        if not image_path:
+            return
+        self._json_meta[key] = data
         if data["shapes"]:
-            self._known_empty.discard(image_path)
+            self._known_empty.discard(key)
         else:
-            self._known_empty.add(image_path)
-        if image_path:
-            self._annotations_by_image[image_path] = list(self._canvas.annotations)
-            self._saved_sig[image_path] = _annotation_signature(self._canvas.annotations)
+            self._known_empty.add(key)
+        self._annotations_by_image[key] = list(anns)
+        self._saved_sig[key] = _annotation_signature(anns)
+
+    def _write_annotations_json(self, path) -> None:
+        image_path = self._current_image_path
+        iw, ih = self._canvas.image_size
+        self._write_annotations_to(
+            path, image_path, self._canvas.annotations, iw, ih
+        )
         self._update_dirty_ui()
 
     def _quick_save(self) -> None:
@@ -1715,6 +2001,16 @@ class MainWindow(QMainWindow):
 
         self._populate_image_list()
         self._load_current(0)
+        self._settings.setValue("last_folder", folder)
+
+    def _reopen_last_folder(self) -> None:
+        folder = self._settings.value("last_folder", "", type=str) or ""
+        if not folder or not Path(folder).is_dir():
+            QMessageBox.information(
+                self, "Reopen Last Folder", "No recent folder found."
+            )
+            return
+        self._open_folder(folder)
 
     def _load_current(self, index: int) -> bool:
         if not (0 <= index < len(self._image_files)):
@@ -2069,6 +2365,50 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ #
     # AI defect check (trained Mask R-CNN + OK-sample fallback)
     # ------------------------------------------------------------------ #
+    def _load_ai_thresholds(self) -> dict[str, float]:
+        """Per-class confidence floors persisted as a JSON object."""
+        raw = self._settings.value("ai_thresholds", "", type=str) or ""
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        out: dict[str, float] = {}
+        for key, value in parsed.items():
+            try:
+                score = float(value)
+            except (TypeError, ValueError):
+                continue
+            if 0.0 <= score <= 1.0:
+                out[str(key)] = score
+        return out
+
+    def _ai_threshold_for(self, label: str) -> float:
+        return float(self._ai_thresholds.get(label, self._ai_score))
+
+    def _ai_floor(self) -> float:
+        """Lowest configured floor: what the backend should not pre-filter."""
+        values = [v for v in self._ai_thresholds.values() if 0.0 < v <= 1.0]
+        return min(values) if values else float(self._ai_score)
+
+    def _ai_cache_key(self, image_path) -> tuple:
+        try:
+            mtime = Path(image_path).stat().st_mtime_ns
+        except OSError:
+            mtime = 0
+        return (
+            str(image_path),
+            mtime,
+            self._ai_weights,
+            self._ai_classes,
+            self._ai_device,
+            self._ai_config,
+            round(self._ai_floor(), 4),
+        )
+
     def _ai_model_configured(self) -> bool:
         """True when a checkpoint and a Python interpreter are both usable."""
         return bool(
@@ -2082,9 +2422,21 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "_ai_status_label"):
             return
         if self._ai_model_configured():
+            if self._ai_thresholds:
+                classes = [
+                    c.strip()
+                    for c in self._ai_classes.split(",")
+                    if c.strip()
+                ]
+                detail = " · ".join(
+                    f"{name} {self._ai_threshold_for(name):.2f}"
+                    for name in classes
+                )
+            else:
+                detail = f"score ≥ {self._ai_score:.2f}"
             self._ai_status_label.setText(
                 f"Model: {Path(self._ai_weights).name}\n"
-                f"score ≥ {self._ai_score:.2f} · {self._ai_device}"
+                f"{detail} · {self._ai_device}"
             )
             return
         if self._ai_model.ready:
@@ -2259,15 +2611,17 @@ class MainWindow(QMainWindow):
             return
         self._ai_check_with_samples()
 
-    def _ai_check_with_model(self) -> None:
+    def _ai_command_for(self, image_path) -> list[str]:
         cmd = [
             self._ai_python,
             str(_AI_SCRIPT),
-            str(self._current_image_path),
+            str(image_path),
             "--weights",
             self._ai_weights,
+            # The backend pre-filters at the lowest class floor; the app
+            # applies the per-class floors afterwards.
             "--score",
-            f"{self._ai_score:.3f}",
+            f"{self._ai_floor():.3f}",
             "--classes",
             self._ai_classes,
             "--device",
@@ -2275,39 +2629,87 @@ class MainWindow(QMainWindow):
         ]
         if self._ai_config and Path(self._ai_config).is_file():
             cmd += ["--config", self._ai_config]
+        return cmd
 
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        self.statusBar().showMessage("AI Check: running model…")
+    def _cancel_current_ai(self) -> None:
+        self._ai_batch_cancel = True
+        worker = getattr(self, "_ai_worker", None)
+        if worker is not None:
+            worker.cancel()
+        loop = getattr(self, "_ai_loop", None)
+        if loop is not None:
+            loop.quit()
+
+    def _run_ai_command(self, cmd, title="AI Check", label="Running model…", dialog=None):
+        """Run the backend without freezing the GUI.
+
+        Returns ``(returncode, stdout, stderr)``, an exception, or ``None``
+        when the user cancels.  ``Popen`` runs in ``_AIWorker``; a local
+        event loop keeps the window responsive and Cancel kills the child.
+        """
+        worker = _AIWorker(cmd, parent=self)
+        self._ai_worker = worker
+        self._ai_loop = None
+
+        own_dialog = dialog is None
+        cancel_slot = self._cancel_current_ai
+        if own_dialog:
+            dialog = QProgressDialog(label, "Cancel", 0, 0, self)
+            dialog.setWindowTitle(title)
+            dialog.setMinimumDuration(0)
+            dialog.setWindowModality(Qt.WindowModality.WindowModal)
+            dialog.setAutoClose(False)
+            dialog.setAutoReset(False)
+            dialog.canceled.connect(cancel_slot)
+        worker.start()
+        if own_dialog:
+            dialog.show()
+        # Pump UI events while the worker runs; Cancel kills the child so
+        # this loop exits promptly instead of waiting for the timeout.
+        while worker.isRunning():
+            QApplication.processEvents()
+            worker.wait(20)
+        worker.wait()
         QApplication.processEvents()
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=300,
-            )
-        except subprocess.TimeoutExpired:
+        if own_dialog:
+            # Closing a QProgressDialog emits canceled; drop the connection
+            # first so a finished run is not mistaken for a cancellation.
+            try:
+                dialog.canceled.disconnect(cancel_slot)
+            except (TypeError, RuntimeError):
+                pass
+            dialog.close()
+        self._ai_worker = None
+        if worker.cancelled or worker.result is None:
+            return None
+        return worker.result
+
+    def _ai_check_with_model(self) -> None:
+        cmd = self._ai_command_for(self._current_image_path)
+        result = self._run_ai_command(cmd)
+        if result is None:
+            self.statusBar().showMessage("AI Check cancelled", 4000)
+            return
+        if isinstance(result, subprocess.TimeoutExpired):
             QMessageBox.warning(
                 self, "AI Check", "The AI model did not finish within 5 minutes."
             )
             return
-        except OSError as exc:
+        if isinstance(result, Exception):
             QMessageBox.warning(
-                self, "AI Check", f"Could not start the AI backend:\n{exc}"
+                self, "AI Check", f"Could not run the AI backend:\n{result}"
             )
             return
-        finally:
-            QApplication.restoreOverrideCursor()
 
-        payload = self._parse_ai_payload(proc.stdout)
+        returncode, stdout, stderr = result
+        payload = self._parse_ai_payload(stdout)
         if payload is None:
-            detail = (proc.stderr or proc.stdout or "").strip()
-            detail = detail[-1500:]
+            detail = (stderr or stdout or "").strip()[-1500:]
             QMessageBox.warning(
                 self,
                 "AI Check",
                 "The AI backend returned no result.\n\n"
-                f"exit code: {proc.returncode}\n{detail}",
+                f"exit code: {returncode}\n{detail}",
             )
             return
         if not payload.get("ok"):
@@ -2315,7 +2717,9 @@ class MainWindow(QMainWindow):
                 self, "AI Check", str(payload.get("error") or "Unknown error")
             )
             return
-        self._apply_ai_instances(payload.get("instances") or [])
+        instances = payload.get("instances") or []
+        self._ai_cache[self._ai_cache_key(self._current_image_path)] = instances
+        self._apply_ai_instances(instances)
 
     def _ai_check_with_samples(self) -> None:
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
@@ -2378,13 +2782,8 @@ class MainWindow(QMainWindow):
             8000,
         )
 
-    def _apply_ai_instances(self, instances) -> None:
-        """Turn backend instances into real annotations (one undo step).
-
-        Re-running AI Check replaces the previous AI suggestions on this
-        image instead of stacking duplicates; manually drawn shapes and
-        annotations loaded from JSON are untouched.
-        """
+    def _clean_ai_instances(self, instances):
+        """Validate backend instances and apply the per-class floors."""
         cleaned = []
         for item in instances:
             if not isinstance(item, dict):
@@ -2401,8 +2800,33 @@ class MainWindow(QMainWindow):
                 score = float(item.get("score") or 0.0)
             except (TypeError, ValueError):
                 score = 0.0
+            if score < self._ai_threshold_for(label):
+                continue
             cleaned.append((label, points, score))
+        return cleaned
 
+    def _merge_ai_annotations(self, anns, cleaned):
+        """Return ``anns`` with old AI shapes replaced by ``cleaned``."""
+        kept = [a for a in anns if not (a.flags or {}).get("ai")]
+        for label, points, score in cleaned:
+            annotation = Annotation(
+                label=label,
+                points=points,
+                description=f"AI {label} ({score:.2f})",
+                flags={"ai": True, "score": round(score, 3)},
+            )
+            annotation.color = self._canvas.color_for_label(label)
+            kept.append(annotation)
+        return kept
+
+    def _apply_ai_instances(self, instances) -> None:
+        """Turn backend instances into real annotations (one undo step).
+
+        Re-running AI Check replaces the previous AI suggestions on this
+        image instead of stacking duplicates; manually drawn shapes and
+        annotations loaded from JSON are untouched.
+        """
+        cleaned = self._clean_ai_instances(instances)
         old_ai = [
             i
             for i, ann in enumerate(self._canvas.annotations)
@@ -2430,32 +2854,22 @@ class MainWindow(QMainWindow):
             return
 
         self._record_undo()
-        if old_ai:
-            drop = set(old_ai)
-            self._canvas.annotations = [
-                ann
-                for i, ann in enumerate(self._canvas.annotations)
-                if i not in drop
-            ]
-        start = len(self._canvas.annotations)
+        before = len(self._canvas.annotations)
+        self._canvas.annotations = self._merge_ai_annotations(
+            self._canvas.annotations, cleaned
+        )
+        start = before - len(old_ai)
         counts: dict[str, int] = {}
-        for label, points, score in cleaned:
-            annotation = Annotation(
-                label=label,
-                points=points,
-                description=f"AI {label} ({score:.2f})",
-                flags={"ai": True, "score": round(score, 3)},
-            )
-            annotation.color = self._canvas.color_for_label(label)
-            self._canvas.annotations.append(annotation)
+        for label, _points, _score in cleaned:
             self._register_label(label)
             counts[label] = counts.get(label, 0) + 1
         summary = ", ".join(
             f"{name} {count}" for name, count in sorted(counts.items())
         )
-        self._canvas._select(
-            set(range(start, len(self._canvas.annotations))), primary=start
-        )
+        if start < len(self._canvas.annotations):
+            self._canvas._select(
+                set(range(start, len(self._canvas.annotations))), primary=start
+            )
         self._sync_selection_ui()
         self._canvas.update()
         self._update_dirty_ui()
@@ -2463,6 +2877,126 @@ class MainWindow(QMainWindow):
             f"AI Check: {len(cleaned)} defect suggestion(s) "
             f"({summary}) — review, then save",
             8000,
+        )
+
+    def _ai_apply_to_path(self, path, instances) -> int:
+        """Apply AI instances to one image (current canvas or a sibling)."""
+        path = Path(path)
+        cleaned = self._clean_ai_instances(instances)
+        if str(path) == self._current_image_path:
+            self._apply_ai_instances(instances)
+            # Persist immediately: a folder batch must leave disk consistent
+            # even when the current image is the one being annotated.
+            self._write_annotations_json(path.with_suffix(".json"))
+            return len(cleaned)
+        anns = self._annotations_by_image.get(str(path))
+        if anns is None:
+            anns = self._load_sibling_annotations(path)
+        merged = self._merge_ai_annotations(list(anns), cleaned)
+        size = QImageReader(str(path)).size()
+        if not size.isValid():
+            raise OSError(f"unreadable image: {path.name}")
+        self._write_annotations_to(
+            path.with_suffix(".json"),
+            str(path),
+            merged,
+            size.width(),
+            size.height(),
+        )
+        return len(cleaned)
+
+    def _ai_check_folder(self) -> None:
+        """Scan every image in the open folder, one at a time, cancellably."""
+        if not self._image_files:
+            QMessageBox.information(
+                self, "AI Check Folder", "Open a folder first."
+            )
+            return
+        if not self._ai_model_configured():
+            self._ensure_ai_model()
+            if not self._ai_model_configured():
+                QMessageBox.information(
+                    self,
+                    "AI Check Folder",
+                    "Batch scan needs a trained checkpoint (.pth).\n"
+                    "Configure one with AI → Set AI Model.",
+                )
+                return
+        count = len(self._image_files)
+        reply = QMessageBox.question(
+            self,
+            "AI Check Folder",
+            f"Scan all {count} images and replace their AI suggestions?\n\n"
+            "Manual and loaded shapes are never touched; only shapes flagged "
+            "ai=true are replaced. Each result is saved next to its image.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        dialog = QProgressDialog(
+            "AI Check: scanning folder…", "Cancel", 0, count, self
+        )
+        dialog.setWindowTitle("AI Check Folder")
+        dialog.setMinimumDuration(0)
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        self._ai_batch_cancel = False
+        cancel_slot = self._cancel_current_ai
+        dialog.canceled.connect(cancel_slot)
+        dialog.show()
+
+        scanned = saved = failed = added = 0
+        try:
+            for i, path in enumerate(self._image_files):
+                if self._ai_batch_cancel:
+                    break
+                dialog.setValue(i)
+                dialog.setLabelText(
+                    f"AI Check: {path.name} ({i + 1}/{count})"
+                )
+                QApplication.processEvents()
+                key = self._ai_cache_key(path)
+                instances = self._ai_cache.get(key)
+                if instances is None:
+                    result = self._run_ai_command(
+                        self._ai_command_for(path), dialog=dialog
+                    )
+                    if self._ai_batch_cancel:
+                        break
+                    if isinstance(result, tuple):
+                        returncode, stdout, stderr = result
+                        payload = self._parse_ai_payload(stdout)
+                        if payload is not None and payload.get("ok"):
+                            instances = payload.get("instances") or []
+                            self._ai_cache[key] = instances
+                        else:
+                            failed += 1
+                            continue
+                    else:
+                        failed += 1
+                        continue
+                scanned += 1
+                try:
+                    added += self._ai_apply_to_path(path, instances)
+                    saved += 1
+                except OSError:
+                    failed += 1
+        finally:
+            try:
+                dialog.canceled.disconnect(cancel_slot)
+            except (TypeError, RuntimeError):
+                pass
+            dialog.close()
+
+        self._refresh_progress()
+        self._update_dirty_ui()
+        suffix = " (cancelled)" if self._ai_batch_cancel else ""
+        self.statusBar().showMessage(
+            f"AI Check Folder: {scanned} scanned, {saved} saved, "
+            f"{added} suggestion(s), {failed} failed{suffix}",
+            10000,
         )
 
     def _ai_sensitivity(self) -> None:
@@ -2506,6 +3040,52 @@ class MainWindow(QMainWindow):
             "(lower = more suggestions)",
             4000,
         )
+
+    def _ai_per_class_thresholds(self) -> None:
+        """Edit one confidence floor per class (persisted to QSettings)."""
+        if not self._ai_model_configured():
+            # The OK-sample fallback is not class-based; reuse sigma prompt.
+            self._ai_sensitivity()
+            return
+        classes = [c.strip() for c in self._ai_classes.split(",") if c.strip()]
+        if not classes:
+            classes = ["NG"]
+        dialog = QDialog(self)
+        dialog.setWindowTitle("AI Per-class Thresholds")
+        dialog.setMinimumWidth(320)
+        form = QFormLayout(dialog)
+        spins = {}
+        for name in classes:
+            spin = QDoubleSpinBox()
+            spin.setRange(0.05, 0.99)
+            spin.setSingleStep(0.05)
+            spin.setDecimals(2)
+            spin.setValue(float(self._ai_thresholds.get(name, self._ai_score)))
+            form.addRow(f"{name}:", spin)
+            spins[name] = spin
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._ai_thresholds = {
+            name: float(spins[name].value()) for name in classes
+        }
+        self._settings.setValue(
+            "ai_thresholds", json.dumps(self._ai_thresholds)
+        )
+        self._ai_score = self._ai_floor()
+        self._settings.setValue("ai_score", self._ai_score)
+        self._update_ai_status()
+        summary = ", ".join(
+            f"{name} {value:.2f}"
+            for name, value in self._ai_thresholds.items()
+        )
+        self.statusBar().showMessage(f"AI thresholds: {summary}", 6000)
 
     def _clear_ai_model(self) -> None:
         self._ai_model = OKSampleModel()
@@ -2655,16 +3235,19 @@ def main() -> None:
         raise SystemExit(validate_folder(args[1]))
 
     if args and args[0] == "--export":
-        if len(args) < 4 or args[1] not in ("coco", "yolo"):
+        if len(args) < 4 or args[1] not in ("coco", "yolo", "yolo-seg"):
             print(
                 "usage: python3 main.py --export coco <folder> <out.json>\n"
-                "       python3 main.py --export yolo <folder> <outdir>"
+                "       python3 main.py --export yolo <folder> <outdir>\n"
+                "       python3 main.py --export yolo-seg <folder> <outdir>"
             )
             raise SystemExit(2)
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         app = QApplication(sys.argv[:1])  # QImageReader needs an app instance
         if args[1] == "coco":
             raise SystemExit(export_coco(args[2], args[3]))
+        if args[1] == "yolo-seg":
+            raise SystemExit(export_yolo_seg(args[2], args[3]))
         raise SystemExit(export_yolo(args[2], args[3]))
 
     app = QApplication(sys.argv)

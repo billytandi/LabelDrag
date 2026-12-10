@@ -1439,22 +1439,37 @@ def t_ai_model_backend():
         ],
     }
 
-    class FakeProc:
-        returncode = 0
-        stdout = json.dumps(payload)
-        stderr = ""
+    captured = {}
 
-    class EmptyProc:
-        returncode = 0
-        stdout = json.dumps({"ok": True, "instances": []})
-        stderr = ""
+    def make_popen(payload_obj, returncode=0, capture=False):
+        class _FakePopen:
+            def __init__(self, cmd, **kwargs):
+                if capture:
+                    captured["argv"] = list(cmd)
+                self.returncode = returncode
+
+            def communicate(self, timeout=None):
+                return json.dumps(payload_obj), ""
+
+            def kill(self):
+                pass
+
+        return _FakePopen
+
+    def run_ai(payload_obj, returncode=0):
+        with mock.patch.object(
+            main_mod.subprocess,
+            "Popen",
+            make_popen(payload_obj, returncode),
+        ):
+            win._ai_check()
 
     with mock.patch.object(
-        main_mod.subprocess, "run", return_value=FakeProc()
-    ) as run:
+        main_mod.subprocess, "Popen", make_popen(payload, capture=True)
+    ):
         win._ai_check()
-    assert run.called
-    argv = run.call_args[0][0]
+    assert "argv" in captured
+    argv = captured["argv"]
     assert str(weights) in argv and "--weights" in argv
     assert "--score" in argv and "--classes" in argv
     assert len(cv.annotations) == 2
@@ -1469,41 +1484,23 @@ def t_ai_model_backend():
     assert len(cv.annotations) == 0
 
     # Re-running replaces previous AI suggestions instead of stacking them.
-    with mock.patch.object(
-        main_mod.subprocess, "run", return_value=FakeProc()
-    ):
-        win._ai_check()
+    run_ai(payload)
     assert len(cv.annotations) == 2
     one = dict(payload)
     one["instances"] = payload["instances"][:1]
-
-    class OneProc:
-        returncode = 0
-        stdout = json.dumps(one)
-        stderr = ""
-
-    with mock.patch.object(
-        main_mod.subprocess, "run", return_value=OneProc()
-    ):
-        win._ai_check()
+    run_ai(one)
     assert len(cv.annotations) == 1 and cv.annotations[0].label == "ERASED"
 
     # A clean scan removes stale AI suggestions.
-    with mock.patch.object(
-        main_mod.subprocess, "run", return_value=EmptyProc()
-    ):
-        win._ai_check()
+    run_ai({"ok": True, "instances": []})
     assert len(cv.annotations) == 0
     assert "previous AI suggestions removed" in win.statusBar().currentMessage()
 
     # A backend error is reported, not crashes, and adds nothing.
-    class BadProc:
-        returncode = 1
-        stdout = json.dumps({"ok": False, "error": "boom"})
-        stderr = ""
-
     with mock.patch.object(
-        main_mod.subprocess, "run", return_value=BadProc()
+        main_mod.subprocess,
+        "Popen",
+        make_popen({"ok": False, "error": "boom"}, returncode=1),
     ):
         with mock.patch.object(main_mod.QMessageBox, "warning") as warn:
             win._ai_check()
@@ -1511,10 +1508,7 @@ def t_ai_model_backend():
     assert len(cv.annotations) == 0
 
     # An empty result is a clean image.
-    with mock.patch.object(
-        main_mod.subprocess, "run", return_value=EmptyProc()
-    ):
-        win._ai_check()
+    run_ai({"ok": True, "instances": []})
     assert "looks OK" in win.statusBar().currentMessage()
 
     # A model threshold can be edited and is used for the next run.
@@ -1535,6 +1529,176 @@ def t_ai_model_backend():
     win._open_image(str(IMG)); app.processEvents()
 check("AI model backend: checkpoint scan, parse suggestions, undo, errors",
       t_ai_model_backend)
+
+
+def t_per_class_thresholds():
+    win._ai_score = 0.5
+    win._ai_thresholds = {"ERASED": 0.9, "SCRATCH": 0.3}
+    inst = [
+        {"label": "ERASED", "score": 0.80, "points": [[0, 0], [1, 0], [1, 1]]},
+        {"label": "ERASED", "score": 0.95, "points": [[0, 0], [2, 0], [2, 2]]},
+        {"label": "SCRATCH", "score": 0.40, "points": [[0, 0], [3, 0], [3, 3]]},
+        {"label": "STAIN", "score": 0.40, "points": [[0, 0], [4, 0], [4, 4]]},
+    ]
+    cleaned = win._clean_ai_instances(inst)
+    # ERASED 0.80 is below its 0.90 floor; STAIN falls back to 0.50.
+    assert [c[0] for c in cleaned] == ["ERASED", "SCRATCH"]
+    assert cleaned[0][2] == 0.95
+    assert win._ai_threshold_for("STAIN") == 0.5
+    assert abs(win._ai_floor() - 0.3) < 1e-9
+    # Persistence round-trip (the dialog writes this JSON string).
+    win._settings.setValue("ai_thresholds", json.dumps({"A": 0.7}))
+    assert win._load_ai_thresholds() == {"A": 0.7}
+    win._settings.remove("ai_thresholds")
+    win._ai_thresholds = {}
+    win._ai_score = 0.5
+check("per-class thresholds filter instances and persist", t_per_class_thresholds)
+
+
+def t_zoom_to_selection():
+    win._open_image(str(BIG)); app.processEvents()
+    cv.annotations = [Annotation("a", [[100, 100], [300, 100], [300, 200], [100, 200]])]
+    cv._select({0}, primary=0)
+    cv.reset_zoom(); app.processEvents()
+    before = cv.zoom_factor
+    assert cv.zoom_to_selection() is True
+    assert cv.zoom_factor > before
+    cv._select(set())
+    assert cv.zoom_to_selection() is False
+    win._open_image(str(IMG)); app.processEvents()
+check("zoom to selection (F) fits the selected shape", t_zoom_to_selection)
+
+
+def t_validation_extra_checks():
+    import contextlib, io
+    d = tmp / "val_extra"
+    d.mkdir(exist_ok=True)
+    make_image(d / "a.png", 100, 100)
+    plain = {"shape_type": "polygon", "group_id": None,
+             "description": "", "flags": {}, "mask": None}
+    shapes = [
+        dict(plain, label="X", points=[[10, 10], [40, 10], [40, 40], [10, 40]]),
+        dict(plain, label="X", points=[[10, 10], [40, 10], [40, 40], [10, 40]]),
+        dict(plain, label="Y", points=[[50, 50], [50, 50], [50, 50]]),
+        dict(plain, label="Z", points=[[0, 0], [80, 80], [80, 0], [0, 80]]),
+    ]
+    (d / "a.json").write_text(json.dumps({
+        "version": "4.5.6", "flags": {}, "imagePath": "a.png",
+        "imageData": None, "imageHeight": 100, "imageWidth": 100,
+        "shapes": shapes,
+    }), encoding="utf-8")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = main_mod.validate_folder(str(d))
+    text = buf.getvalue()
+    assert code == 0  # warnings, not errors
+    assert "duplicate of shape" in text
+    assert "zero area" in text
+    assert "self-intersecting" in text
+check("validation flags duplicates, zero-area and self-intersections",
+      t_validation_extra_checks)
+
+
+def t_yolo_seg_export():
+    import contextlib, io
+    d = tmp / "seg_src"
+    d.mkdir(exist_ok=True)
+    make_image(d / "a.png", 200, 100)
+    (d / "a.json").write_text(json.dumps({
+        "version": "4.5.6", "flags": {}, "imagePath": "a.png",
+        "imageData": None, "imageHeight": 100, "imageWidth": 200,
+        "shapes": [{
+            "label": "ERASED",
+            "points": [[0, 0], [200, 0], [200, 100], [0, 100]],
+            "shape_type": "polygon", "group_id": None,
+            "description": "", "flags": {}, "mask": None,
+        }],
+    }), encoding="utf-8")
+    out = tmp / "seg_out"
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert main_mod.export_yolo_seg(str(d), str(out)) == 0
+    line = (out / "a.txt").read_text().strip()
+    vals = [float(v) for v in line.split()[1:]]
+    assert line.split()[0] == "0"
+    assert len(vals) == 8
+    assert vals[0] == 0.0 and vals[2] == 1.0 and vals[3] == 0.0
+    assert vals[5] == 1.0  # bottom edge normalised
+    assert (out / "classes.txt").read_text().strip() == "ERASED"
+check("YOLO segmentation export writes normalised polygons", t_yolo_seg_export)
+
+
+def t_dark_mode_and_last_folder():
+    win._set_dark_mode(False)
+    assert win.styleSheet() == ""
+    win._set_dark_mode(True)
+    assert win.styleSheet() != ""
+    assert win._settings.value("dark_mode", type=bool) is True
+    win._set_dark_mode(False)
+    assert win.styleSheet() == ""
+
+    d = tmp / "reopen"
+    d.mkdir(exist_ok=True)
+    make_image(d / "a.png", 60, 60)
+    with mock.patch.object(main_mod.QFileDialog, "getExistingDirectory",
+                           return_value=str(d)):
+        win._open_folder()
+    assert win._settings.value("last_folder", type=str) == str(d)
+    # Reopen uses the stored folder (no dialog needed).
+    win._image_files = []
+    win._reopen_last_folder(); app.processEvents()
+    assert Path(win._current_image_path).name == "a.png"
+check("dark mode toggles stylesheet; last folder reopens", t_dark_mode_and_last_folder)
+
+
+def t_batch_ai_folder():
+    d = tmp / "batch_ai"
+    d.mkdir(exist_ok=True)
+    for name in ("a.png", "b.png"):
+        make_image(d / name, 200, 100)
+    weights = tmp / "batch_model.pth"
+    weights.write_bytes(b"x")
+    win._ai_weights = str(weights)
+    win._ai_python = sys.executable
+    win._ai_config = ""
+    win._ai_classes = "ERASED,SCRATCH,STAIN"
+    win._ai_score = 0.5
+    win._ai_thresholds = {}
+    win._ai_cache = {}
+    win._open_folder(str(d)); app.processEvents()
+
+    payload = {"ok": True, "instances": [{
+        "label": "ERASED", "score": 0.9,
+        "points": [[10, 10], [50, 10], [50, 40], [10, 40]],
+    }]}
+
+    def make(payload_obj):
+        class P:
+            def __init__(self, cmd, **kw):
+                self.returncode = 0
+            def communicate(self, timeout=None):
+                return json.dumps(payload_obj), ""
+            def kill(self):
+                pass
+        return P
+
+    with mock.patch.object(main_mod.subprocess, "Popen", make(payload)):
+        with mock.patch.object(
+            main_mod.QMessageBox, "question",
+            return_value=main_mod.QMessageBox.StandardButton.Yes,
+        ), mock.patch.object(main_mod.QMessageBox, "information"):
+            win._ai_check_folder()
+
+    for name in ("a", "b"):
+        data = json.loads((d / f"{name}.json").read_text(encoding="utf-8"))
+        assert [s["label"] for s in data["shapes"]] == ["ERASED"]
+        assert data["shapes"][0]["flags"]["ai"] is True
+    assert win._ai_cache  # results cached for revisits
+    win._ai_weights = ""
+    win._ai_python = ""
+    win._ai_cache = {}
+    win._open_image(str(IMG)); app.processEvents()
+check("AI Check Folder scans every image and saves siblings", t_batch_ai_folder)
 
 print("\n=== SUMMARY ===")
 passed=sum(1 for _,s,_ in results if s=="PASS")

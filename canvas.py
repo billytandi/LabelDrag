@@ -325,6 +325,50 @@ class ImageCanvas(QWidget):
     def reset_zoom(self) -> None:
         self.set_zoom(1.0)
 
+    def zoom_to_selection(self, margin: float = 0.12) -> bool:
+        """Zoom/pan so the selected annotation(s) fill the view.
+
+        Returns False when nothing is selected (the caller can then fall
+        back to fit-to-view).  ``margin`` is the fraction of the viewport
+        left as breathing room on each side.
+        """
+        indices = set(self._selected_indices)
+        if self._selected_index is not None:
+            indices.add(self._selected_index)
+        indices = {i for i in indices if 0 <= i < len(self._annotations)}
+        if not indices or self._pixmap is None:
+            return False
+        xs = [p[0] for i in indices for p in self._annotations[i].points]
+        ys = [p[1] for i in indices for p in self._annotations[i].points]
+        if not xs or not ys:
+            return False
+        iw, ih = self._image_size
+        w, h = self.width(), self.height()
+        if iw == 0 or ih == 0 or w == 0 or h == 0:
+            return False
+        x1, x2 = min(xs), max(xs)
+        y1, y2 = min(ys), max(ys)
+        margin = max(0.0, min(0.45, float(margin)))
+        target_w = w * (1.0 - 2.0 * margin)
+        target_h = h * (1.0 - 2.0 * margin)
+        span_w = max(1.0, x2 - x1)
+        span_h = max(1.0, y2 - y1)
+        self._fit_scale = min(w / iw, h / ih)
+        if self._fit_scale <= 0:
+            return False
+        needed = min(target_w / span_w, target_h / span_h)
+        zoom = needed / self._fit_scale
+        self._zoom = max(self._MIN_ZOOM, min(self._MAX_ZOOM, zoom))
+        self._scale = self._fit_scale * self._zoom
+        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        self._offset = self._clamp_offset(
+            (w / 2.0 - cx * self._scale, h / 2.0 - cy * self._scale)
+        )
+        self._update_scaled_pixmap()
+        self.zoom_changed.emit(self._zoom)
+        self.update()
+        return True
+
     def _restore_cursor(self) -> None:
         """Reset the mouse cursor to the crosshair default."""
         self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
