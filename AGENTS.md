@@ -11,10 +11,11 @@ python3 main.py [image-or-folder]
 python3 main.py --validate <folder>
 python3 main.py --export coco <folder> <out.json>
 python3 main.py --export yolo <folder> <outdir>
+python3 main.py --export yolo-seg <folder> <outdir>
 python3 main.py --version
 ```
 
-- Optional CLI arg opens that image/folder on launch (`_open_image(path)` / `_open_folder(path)` accept an explicit path, skipping dialogs). `--validate` runs `validate_folder()` headless and exits non-zero on errors. `--export coco|yolo` runs `export_coco`/`export_yolo` headless (same functions as the File menu); both read-only against the dataset. CLI modes force `QT_QPA_PLATFORM=offscreen` so they work without X.
+- Optional CLI arg opens that image/folder on launch (`_open_image(path)` / `_open_folder(path)` accept an explicit path, skipping dialogs). `--validate` runs `validate_folder()` headless and exits non-zero on errors; the same check is in File → Validate Folder… (`_validate_folder_ui`). `--export coco|yolo|yolo-seg` runs `export_coco`/`export_yolo`/`export_yolo_seg` headless (same functions as the File menu); all are read-only against the dataset. CLI modes force `QT_QPA_PLATFORM=offscreen` so they work without X.
 - Only external dependency: **PyQt6** (`requirements.txt`). Qt loads images natively (png/jpg/bmp/webp/tiff verified on this system; there is no GIF plugin here, so `.gif` is not offered).
 - AI Check is optional and external: `ai_infer.py` runs a Detectron2 checkpoint in a *separate* Python environment (default `../AI/.venv/bin/python` when it exists). The app itself never imports torch/detectron2.
 - This system's X11 session lacks `libxcb-cursor0`, which Qt's xcb platform plugin needs — without it `QApplication` aborts on startup. Proper fix: `sudo apt install libxcb-cursor0`. (Workaround used for the currently running instance: extract the `.deb` locally and launch with `LD_LIBRARY_PATH` pointing at it.)
@@ -25,12 +26,12 @@ python3 main.py --version
 
 | File | Role |
 |------|------|
-| `main.py` | Application entrypoint (`QMainWindow`): menus, shortcuts, image list panel, undo/redo, auto-save/dirty tracking, lossless save/load, validation + COCO/YOLO export CLI, labels.txt. Run this. |
+| `main.py` | Application entrypoint (`QMainWindow`): menus, shortcuts, image list panel, undo/redo, auto-save/dirty tracking, lossless save/load, validation + COCO/YOLO/YOLO-seg export CLI, labels.txt. Run this. |
 | `canvas.py` | `ImageCanvas` widget: fit-to-view display, rectangle + polygon tools, click-select/drag-move, resize/vertex handles, zoom/pan/pinch, per-label colours, painting. |
 | `annotation.py` | `Annotation` dataclass (`label`, `points`, `group_id`, `description`, `flags`, `mask`, UI-only `color`) + `to_labelme_shape()`. Framework-independent. |
 | `ai_infer.py` | External inference backend for **AI Check**: loads a Detectron2 Mask R-CNN checkpoint, converts predicted masks to simplified polygons, prints one JSON object. Run by the configured AI Python, not by the app. |
 | `ai_model.py` | Dependency-free fallback: per-pixel OK-sample anomaly model (means/std over aligned grayscale grids). |
-| `tests/test_app.py` | Headless regression suite (66 checks, no pytest) covering all features. |
+| `tests/test_app.py` | Headless regression suite (72 checks, no pytest) covering all features. |
 | `tests/test_realdata.py` | Real-dataset integration test (read-only source; writes only in a temp copy). |
 | `assets/labeldrag.svg` | Window/taskbar icon. |
 | `requirements.txt` | `PyQt6>=6.4.0` |
@@ -83,7 +84,8 @@ Handled in `MainWindow.keyPressEvent`; the focused widget gets events first, and
 | 1–9 | Pick the Nth label in the combo (no 9th label → ignored). |
 | R / P | Rectangle / polygon tool. |
 | Ctrl+E | Edit description / group_id / flags of the selected shape(s). |
-| Ctrl+I | AI Check: run the configured model on the current image and add its predictions as annotations (one undo step). |
+| Ctrl+I | AI Check: run the configured model on the current image and add its predictions as annotations (one undo step). Ctrl+Shift+I = AI Check Folder (batch). |
+| F | Zoom/pan to the selected annotation(s). |
 | H | Hide / show annotations (view only). |
 | ] / [ / \\ | Brighten / darken / reset exposure (view only). |
 | } / { / Ctrl+\\ | Raise / lower / reset contrast (view only). |
@@ -98,11 +100,13 @@ Handled in `MainWindow.keyPressEvent`; the focused widget gets events first, and
 
 ## AI Check (optional)
 
-- Backend A (preferred): a trained Detectron2 Mask R-CNN checkpoint run by an **external** interpreter. `_ai_defaults()` auto-detects `../AI/.venv/bin/python` and `../AI/E3FA/output/**/model_best.pth` (newest) so it works out of the box on this machine; settings (`ai_python`, `ai_model_path`, `ai_config`, `ai_score`, `ai_classes`, `ai_device`) are QSettings keys.
-- `ai_infer.py` is the only torch/detectron2 consumer: one image in, one JSON object out (`ok`, `width`, `height`, `device`, `instances[{label, score, box, points}]`). `_mask_polygon` converts the predicted mask contour to a simplified polygon (falls back to the box). The app calls it with `subprocess.run` (300 s timeout) and parses the last JSON line — it never imports torch.
-- `_apply_ai_instances` inserts ordinary `Annotation`s (label = predicted class, `flags={"ai": true, "score": ...}`) in **one undo step**, selects them, and **replaces** previous `ai`-flagged shapes on that image instead of stacking. A clean scan removes stale AI shapes. Manual/loaded shapes are never touched.
+- Backend A (preferred): a trained Detectron2 Mask R-CNN checkpoint run by an **external** interpreter. `_ai_defaults()` auto-detects `../AI/.venv/bin/python` and `../AI/E3FA/output/**/model_best.pth` (newest) so it works out of the box on this machine; settings (`ai_python`, `ai_model_path`, `ai_config`, `ai_score`, `ai_classes`, `ai_device`, `ai_thresholds`) are QSettings keys.
+- `ai_infer.py` is the only torch/detectron2 consumer: one image in, one JSON object out (`ok`, `width`, `height`, `device`, `instances[{label, score, box, points}]`). `_mask_polygon` converts the predicted mask contour to a simplified polygon (falls back to the box). The app runs it with `Popen` inside `_AIWorker` (a `QThread`) and parses the last JSON line — it never imports torch. `_run_ai_command` pumps events while the worker runs, so the window stays responsive and Cancel kills the child; a `QProgressDialog.canceled` connection must be disconnected before `close()` (closing emits `canceled`, which would otherwise look like a user cancel).
+- **Per-class thresholds**: `_ai_thresholds` (label → floor) is a JSON QSettings blob; `_ai_threshold_for(label)` falls back to `_ai_score`, and `_ai_floor()` (minimum) is what the backend receives as `--score`. `_clean_ai_instances` applies each class's floor client-side, so the dialog (**AI → Per-class Thresholds…**, `_ai_per_class_thresholds`) can set `ERASED 0.9` while `SCRATCH` stays low.
+- `_apply_ai_instances` inserts ordinary `Annotation`s (label = predicted class, `flags={"ai": true, "score": ...}`) in **one undo step**, selects them, and **replaces** previous `ai`-flagged shapes on that image instead of stacking. A clean scan removes stale AI shapes. Manual/loaded shapes are never touched. `_ai_apply_to_path` does the same for a sibling image and writes its JSON atomically via `_write_annotations_to`.
+- **AI Check Folder** (`Ctrl+Shift+I`, `_ai_check_folder`): iterates `_image_files`, reusing `_ai_cache` keyed by image+mtime+model+classes+device+config+floor; each result replaces only `ai` shapes and is saved next to the image. Cancel stops the child and the loop. Only available with a checkpoint (not the OK-sample fallback).
 - Backend B (fallback, dependency-free): `ai_model.py` per-pixel OK-sample mean/std model (`AI → Use OK Sample Folder…`), useful only when every OK frame is the same product/framing; on the shipped E3FA folders it over-fires because OK and NG are different products/lots.
-- Models/checkpoints are not bundled; `main.py` only wires paths. Tests mock `subprocess.run` (`t_ai_model_backend`) and the OK-sample path (`t_ai_check_flow`), so the suite stays offline.
+- Models/checkpoints are not bundled; `main.py` only wires paths. Tests mock `subprocess.Popen` (not `run`) and the OK-sample path, so the suite stays offline and synchronous (the worker is awaited by the event-pump loop).
 
 ## Performance (don't regress)
 
@@ -114,9 +118,9 @@ Handled in `MainWindow.keyPressEvent`; the focused widget gets events first, and
 ## Verified commands
 
 - Syntax: `python3 -m py_compile main.py canvas.py annotation.py tests/test_app.py`
-- Regression suite: `QT_QPA_PLATFORM=offscreen python3 tests/test_app.py` (expects `66/66 passed`)
+- Regression suite: `QT_QPA_PLATFORM=offscreen python3 tests/test_app.py` (expects `72/72 passed`)
 - Real dataset: `QT_QPA_PLATFORM=offscreen python3 tests/test_realdata.py` (skips if dataset absent; override with `LABELDRAG_DATA=/path`)
-- Headless export: `python3 main.py --export coco <folder> <out.json>`, `python3 main.py --export yolo <folder> <outdir>`
+- Headless export: `python3 main.py --export coco <folder> <out.json>`, `python3 main.py --export yolo <folder> <outdir>`, `python3 main.py --export yolo-seg <folder> <outdir>`
 - Launch: `python3 main.py [path]`
 - Install deps: `pip3 install -r requirements.txt` (PyQt6 6.12.1 installed here)
 
@@ -125,7 +129,7 @@ Handled in `MainWindow.keyPressEvent`; the focused widget gets events first, and
 - The label combo **starts empty** (placeholder only, no default `"object"`). Labels auto-register when typed-and-committed (`editingFinished` → `_commit_typed_label`), used to create an annotation, applied via Set Label, or loaded from JSON (`_register_label`/`_sync_labels_from_annotations`). The box auto-shows the selected shape's label and, on navigation, the last-used label if present on that image else its first label (or `_last_label` when the image has none). Drawing with an empty box reuses `_last_label`, else `"unlabeled"`. All auto-showing respects the typing guard.
 - `color` on `Annotation` is UI-only and **canonical per label**: `ImageCanvas.color_for_label()` uses a 20-colour palette in first-appearance order then golden-angle HSL hues — same label always same colour. Relabeling applies the new label's colour to every shape with it; loaded/pasted shapes get canonical colours. LabelMe JSON has no color field, so it is not exported.
 - `ImageCanvas` signals: `annotation_created` (refresh list), `selection_changed` (sync listbox, signals blocked during rebuild), `before_change` (undo snapshot), `changed` (dirty UI), `cycle_requested` (Tab handling).
-- QSettings org/app are both `LabelDrag` (window geometry, auto-save, lock-zoom). `APP_VERSION = "1.3.0"`.
+- QSettings org/app are both `LabelDrag` (window geometry, auto-save, lock-zoom, dark mode, last folder, AI settings). `APP_VERSION = "1.5.0"`.
 - Qt gotcha: `QPushButton.clicked` and `QAction.triggered` pass a `checked: bool`. Slots with an optional first parameter (e.g. `_open_image(path=None)`, `_open_folder(folder=None)`) would receive `False` and must ignore non-`str`/`PathLike` values — otherwise the button silently does nothing. `tests/test_app.py::t_open_buttons_and_menu` clicks the real buttons to guard this.
 - Shape metadata is edited via `ShapePropertiesDialog` (`Ctrl+E` / sidebar button). `_text_to_flags`/`_flags_to_text` parse/emit `key=value` lines (bool/int/float/string) or a JSON object; malformed input reopens the dialog rather than losing edits. Applying properties to a multi-selection records exactly one undo step and does not touch geometry/colours; list rows gain `✎`/`⚑`/`#id` markers.
 

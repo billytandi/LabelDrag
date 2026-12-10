@@ -34,8 +34,9 @@ python3 main.py /path/to/dataset
 | Brightness & contrast for hard images | ✅ `]` `[` and `}` `{` | ✅ |
 | Broken/invalid JSON reporting | ✅ inline marker + validation command | ⚠ |
 | AI defect suggestions (trained Mask R-CNN) | ✅ optional, external checkpoint + Ctrl+I | ❌ |
-| Dataset validation CLI | ✅ `--validate` | ❌ |
-| COCO / YOLO export built in | ✅ `--export` or File menu | ❌ (separate scripts) |
+| Per-class AI thresholds + batch folder scan | ✅ persisted, cancellable, cached | ❌ |
+| Dataset validation CLI | ✅ `--validate` (+ in-app dialog) | ❌ |
+| COCO / YOLO detect / YOLO-seg export built in | ✅ `--export` or File menu | ❌ (separate scripts) |
 | Folder of 652 images walked | ~4.6 s end-to-end (≈7 ms/image) | slower startup and paging |
 
 LabelDrag deliberately does **not** try to do everything labelme does (no
@@ -77,6 +78,13 @@ trained Mask R-CNN checkpoint when one is available.
   on that image instead of stacking duplicates.
 - Threshold via **AI → Detection Threshold…** (default 0.50); a clean scan
   reports that the image looks OK.
+- **AI → Per-class Thresholds…** sets one confidence floor per class
+  (`ERASED`, `SCRATCH`, `STAIN`, …); the backend runs at the lowest floor and
+  each prediction is then checked against its own class floor.
+- **AI → AI Check Folder…** (`Ctrl+Shift+I`) scans the whole open folder
+  image-by-image in a worker thread (Cancel stops the current process), keeps
+  only `ai`-flagged suggestions, and saves each result atomically. Results are
+  cached per image + model + settings, so a re-scan skips unchanged images.
 - Dependency-free fallback: **AI → Use OK Sample Folder…** learns a per-pixel
   model from known-good images (best when every frame is the same product at
   the same framing).
@@ -163,9 +171,13 @@ To point it somewhere else:
 3. Open an image and press **Ctrl+I** (or click **AI Check**).
 
 Default classes are `ERASED,SCRATCH,STAIN` (the order used by the E3FA
-checkpoints); change the confidence floor with **AI → Detection Threshold…**.
-The backend is `ai_infer.py` (one image in, one JSON object out), so a
-different model can be wired in by writing a matching script.
+checkpoints); change the global confidence floor with **AI → Detection
+Threshold…**, or set a floor per class with **AI → Per-class Thresholds…**
+(persisted across sessions). **AI → AI Check Folder…** (`Ctrl+Shift+I`) scans
+every image in the open folder, writing only `ai`-flagged shapes and saving each
+result atomically; unchanged images are skipped on a re-scan. The backend is
+`ai_infer.py` (one image in, one JSON object out), so a different model can be
+wired in by writing a matching script.
 
 ## Run
 
@@ -184,9 +196,10 @@ python3 main.py --validate /path/to/dataset
 ```
 
 It reports unreadable images, invalid JSON, empty labels, shapes without points,
-malformed points, out-of-bounds points, orphan JSON files and
-declared-vs-actual image dimensions. Exit code is non-zero when there are
-errors.
+malformed points, out-of-bounds points, duplicate shapes, nearly zero-area
+polygons, self-intersecting polygons, orphan JSON files and declared-vs-actual
+image dimensions. Exit code is non-zero when there are errors. The same check is
+available in-app via **File → Validate Folder…**.
 
 ## Export for training
 
@@ -199,11 +212,15 @@ python3 main.py --export coco /path/to/dataset out/coco.json
 
 # YOLO detection: classes.txt + one <stem>.txt per image (cx cy w h, normalized)
 python3 main.py --export yolo /path/to/dataset out/yolo/
+
+# YOLO segmentation: classes.txt + one <stem>.txt per image (class x1 y1 x2 y2 …)
+python3 main.py --export yolo-seg /path/to/dataset out/yolo_seg/
 ```
 
 Unannotated images are still included (COCO entry with no annotations, YOLO
 empty label file), so they count as negatives. The same actions are in
-**File → Export COCO JSON…** / **Export YOLO Labels…** while a folder is open.
+**File → Export COCO JSON…** / **Export YOLO Labels…** / **Export YOLO
+Segmentation…** while a folder is open.
 Export is read-only: your dataset files are never modified.
 
 ---
@@ -213,6 +230,8 @@ Export is read-only: your dataset files are never modified.
 | Keys | Action |
 |---|---|
 | `Ctrl+O` / `Ctrl+Shift+O` | Open image / folder |
+| File → Reopen Last Folder | Reopen the most recent folder |
+| `Ctrl+I` / `Ctrl+Shift+I` | AI Check (current image) / AI Check Folder (batch) |
 | `←` `→`, `PgUp` `PgDn` | Previous / next image |
 | `N` / `Shift+N` | Next / previous unannotated image |
 | `Ctrl+S` | Save annotations now |
@@ -232,6 +251,7 @@ Export is read-only: your dataset files are never modified.
 | `Ctrl+A` | Select all |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Cycle selection |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / fit |
+| `F` | Zoom to the selected annotation |
 | Mouse wheel / two-finger scroll | Pan the image (Shift+wheel = horizontal) |
 | Trackpad pinch / `Ctrl+wheel` | Zoom at the cursor (sidebar `− % + Fit`) |
 | Middle-drag or `Space`+drag | Pan |

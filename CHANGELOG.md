@@ -3,6 +3,36 @@
 Semua perubahan penting LabelDrag dicatat di file ini.
 Format mengikuti [Keep a Changelog](https://keepachangelog.com/) dan proyek menggunakan [Semantic Versioning](https://semver.org/).
 
+## [1.5.0] - 2026-12-10
+
+### Ditambahkan
+
+- **Threshold AI per kelas** (**AI → Per-class Thresholds…**): satu confidence
+  floor untuk tiap kelas (`ERASED`, `SCRATCH`, `STAIN`, …), disimpan di
+  QSettings. Backend tetap memakai floor terendah; aplikasi memfilter tiap
+  instance sesuai kelasnya. Fallback OK-sample tetap memakai sigma.
+- **AI Check Folder** (`Ctrl+Shift+I`): memindai seluruh folder satu per satu di
+  thread terpisah, mengganti hanya shape ber-flag `ai=true`, dan menyimpan JSON
+  tiap gambar secara atomik. Hasil di-cache per `(gambar, mtime, model, kelas,
+  device, floor)` sehingga pemindaian ulang tidak menjalankan model lagi.
+- **AI non-blocking + bisa dibatalkan**: backend berjalan di `QThread` lewat
+  `Popen`, jadi jendela tetap responsif dan Cancel benar-benar menghentikan
+  proses anak (timeout 300 s tidak lagi membekukan UI).
+- **Zoom to Selection** (`F`): zoom/pan agar shape terpilih memenuhi layar.
+- **Validasi lebih kuat**: deteksi shape duplikat, poligon dengan luas ~nol, dan
+  poligon berpotongan sendiri (selain cek yang sudah ada). Tersedia lewat
+  **File → Validate Folder…** di aplikasi, bukan hanya CLI.
+- **Dark Mode** (View menu, persisten di QSettings).
+- **Reopen Last Folder** (File menu).
+- **Ekspor YOLO segmentation** (`--export yolo-seg` atau menu File): satu baris
+  poligon ternormalisasi per shape + `classes.txt`.
+
+### Diubah
+
+- Penulis JSON diparameterkan (`_write_annotations_to`) agar AI batch dapat
+  menulis ke gambar mana pun dengan merge lossless yang sama.
+- Suite tes headless bertambah menjadi 72 pemeriksaan.
+
 ## [1.4.0] - 2026-12-10
 
 Rilis pertama yang dipublikasikan ke GitHub.
@@ -32,4 +62,5 @@ Rilis pertama yang dipublikasikan ke GitHub.
 - Dokumentasi workflow Git (`GIT_WORKFLOW.md`) dan skrip bantu commit fitur (`scripts/git-feature.sh`).
 - Suite tes headless: 66 pemeriksaan regresi (`tests/test_app.py`) + tes integrasi dataset nyata (`tests/test_realdata.py`).
 
+[1.5.0]: https://github.com/billytandi/LabelDrag/releases/tag/v1.5.0
 [1.4.0]: https://github.com/billytandi/LabelDrag/releases/tag/v1.4.0
