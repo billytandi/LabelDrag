@@ -39,7 +39,7 @@ Menambahkan menu AI > Run AI Check on Folder yang memindai semua
 gambar di folder terbuka menggunakan ai_infer.py, menampilkan progres
 di status bar, dan mendukung pembatalan saat ditutup.
 
-Hasil inferensi disimpan cache per (path, mtime, model, threshold)
+Hasil inferensi disimpan cache per (path, mtime, model, kelas, device)
 agar membuka ulang gambar yang sama tidak menjalankan subprocess ulang.
 
 Teruji di tests/test_app.py dan tests/test_realdata.py tanpa regresi.
@@ -86,3 +86,14 @@ Git tidak secara default push otomatis setiap ada commit. Untuk otomatisasi penu
 - Git hook `post-commit` yang menjalankan `git push` (tidak disarankan untuk repositori publik karena risiko meng-upload perubahan yang belum diuji).
 
 Pendekatan yang disarankan di LabelDrag: **commit manual dengan deskripsi jelas, lalu `git push` setelah setiap fitur selesai dan lulus tes.**
+
+## Rilis otomatis lewat tag (tanpa token pribadi)
+
+Membuat GitHub Release tidak bisa lewat SSH (SSH hanya untuk operasi Git). Repo ini memakai workflow `.github/workflows/release.yml`: setiap tag `v*` yang di-push otomatis membuat GitHub Release memakai token bawaan Actions (`permissions: contents: write`).
+
+```
+git tag -a v1.5.1 -m "LabelDrag v1.5.1"
+git push origin v1.5.1
+```
+
+Workflow bersifat idempotent: kalau release untuk tag itu sudah ada, job berhenti tanpa error. Catatan rilis dibuat otomatis dari commit sejak tag sebelumnya (`gh release create --generate-notes`). Tidak perlu PAT atau login perangkat berulang.
