@@ -7,3 +7,7 @@ venv/
 .mypy_cache/
 *.tmp
 .DS_Store
+
+# Konfigurasi lokal OpenCode (tidak untuk di-commit)
+.opencode/
+opencode.jsonc
